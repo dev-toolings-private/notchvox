@@ -188,6 +188,23 @@ fn automation() -> Result<IUIAutomation> {
     }
 }
 
+/// What the focused terminal shows right now. Only `place.rs` reads it, to look for
+/// an agent: it is never sent, logged nor kept. Not to be called from the UI thread.
+pub fn screen() -> Option<String> {
+    let _com = Com::init()?;
+    // SAFETY: COM calls on interfaces owned by this thread.
+    unsafe {
+        let element = automation().ok()?.GetFocusedElement().ok()?;
+        let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let ranges = pattern.GetVisibleRanges().ok()?;
+        let mut screen = String::new();
+        for at in 0..ranges.Length().ok()? {
+            screen += &String::from_utf16_lossy(&ranges.GetElement(at).ok()?.GetText(-1).ok()?);
+        }
+        Some(screen)
+    }
+}
+
 type Around = Option<(String, String)>;
 
 fn focused_text(exclude: &[String]) -> Result<(Option<String>, Around)> {

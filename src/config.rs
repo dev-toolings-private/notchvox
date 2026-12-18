@@ -4,11 +4,20 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::t;
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Who turns the voice into text: empty for the first cloud provider that has
+    /// a key (see `cloud::PROVIDERS`), else our server; or one of their names; or
+    /// `serveur`.
+    pub provider: String,
+    /// Language of the app, of `i18n::LANGUAGES`. Empty: the one of Windows.
+    pub interface: String,
+    /// Language spoken, for the cloud providers. Empty: they guess.
+    pub language: String,
     /// The voice server, usually the local end of an SSH tunnel.
     pub server_url: String,
     /// Part of the microphone's name; empty to choose by itself (see `audio::choose`).
@@ -16,6 +25,25 @@ pub struct Config {
     /// Never close the microphone: dictation starts at once, but Windows shows
     /// it in use and a Bluetooth headset stays in its low quality call mode.
     pub keep_mic_open: bool,
+    /// Seconds the microphone stays open after a recording: the next one starts at
+    /// once. The same price as above, for that time.
+    pub mic_stays_seconds: u64,
+    /// Mouse button that dictates, of `mouse::BUTTONS`. Empty: none.
+    pub mouse_button: String,
+    /// Silence that ends a dictation started by a click. Longer lets the user
+    /// think in the middle of a sentence.
+    pub end_after_silence_ms: u64,
+    /// What sends a dictated message: `click`, a button shown once it is written;
+    /// `voice`, « envoie » said at the end; `direct`, as soon as it is written.
+    pub send: String,
+    /// Who answers the questions: an id of `agent::ASSISTANTS`, or empty for the
+    /// first one that is there.
+    pub assistant: String,
+    /// Assistant -> its model, and how hard it thinks (`agent::EFFORTS`).
+    pub models: BTreeMap<String, String>,
+    pub efforts: BTreeMap<String, String>,
+    /// Whether they may search the web.
+    pub web: bool,
     /// Wait between writing the clipboard and Ctrl+V: Chromium reads it late.
     pub paste_delay_ms: u64,
     /// Wait between Ctrl+V and giving the previous clipboard back. Electron apps
@@ -35,9 +63,20 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            provider: String::new(),
+            interface: String::new(),
+            language: "fr".into(),
             server_url: "http://127.0.0.1:8765".into(),
             microphone: String::new(),
             keep_mic_open: false,
+            mic_stays_seconds: 0,
+            mouse_button: String::new(),
+            end_after_silence_ms: 1500,
+            send: "click".into(),
+            assistant: String::new(),
+            models: BTreeMap::new(),
+            efforts: BTreeMap::new(),
+            web: true,
             paste_delay_ms: 40,
             clipboard_restore_ms: 500,
             context_app: true,
@@ -77,7 +116,7 @@ impl Config {
             Err(err) => (
                 // A broken file may be the one that turned the context off.
                 Self { context_app: false, context_text: false, ..Self::default() },
-                Some(format!("config.toml est ignoré : {err}")),
+                Some(t!("config.ignored", error = err)),
             ),
         };
         if let Some(url) = std::env::var("MURMURE_SERVER").ok().filter(|u| !u.trim().is_empty()) {
@@ -95,21 +134,21 @@ impl Config {
     }
 }
 
-/// Remembers the microphone picked in the bar. Only that line changes: the rest
-/// of the file, comments included, belongs to the user.
-pub fn save_microphone(name: &str) -> std::io::Result<()> {
+/// Remembers a choice made in the bar. Only that line changes: the rest of the
+/// file, comments included, belongs to the user.
+pub fn save(setting: &str, value: impl Into<toml::Value>) -> std::io::Result<()> {
     let path = dir().join("config.toml");
     let text = match std::fs::read_to_string(&path) {
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
         text => text.unwrap_or_default(),
     };
     std::fs::create_dir_all(dir())?;
-    std::fs::write(path, with_microphone(&text, name))
+    std::fs::write(path, with_setting(&text, setting, value.into()))
 }
 
-fn with_microphone(text: &str, name: &str) -> String {
-    let line = format!("microphone = {}", toml::Value::from(name));
-    let is_setting = |l: &str| l.split_once('=').is_some_and(|(key, _)| key.trim() == "microphone");
+fn with_setting(text: &str, setting: &str, value: toml::Value) -> String {
+    let line = format!("{setting} = {value}");
+    let is_setting = |l: &str| l.split_once('=').is_some_and(|(key, _)| key.trim() == setting);
     // Settings live above the first table; below, the same word is a snippet.
     let mut above = true;
     let mut found = false;
@@ -153,17 +192,28 @@ mod tests {
     fn picking_a_microphone_keeps_the_rest_of_the_file() {
         let read = |text: &str| toml::from_str::<Config>(text).unwrap();
         let name = "Microphone (Elgato \"Wave\" Go)";
-        assert_eq!(read(&with_microphone("", name)).microphone, name);
+        assert_eq!(read(&with_setting("", "microphone", name.into())).microphone, name);
 
         let text = "# mes réglages\nmicrophone = \"\"\npaste_delay_ms = 60\n\n[snippets]\nmicrophone = \"micro\"\n";
-        let after = with_microphone(text, name);
+        let after = with_setting(text, "microphone", name.into());
         assert!(after.starts_with("# mes réglages\n"));
         let config = read(&after);
         assert_eq!((config.microphone.as_str(), config.paste_delay_ms), (name, 60));
         assert_eq!(config.snippets["microphone"], "micro");
 
-        let only_snippets = with_microphone("[snippets]\nmicrophone = \"micro\"\n", name);
+        assert!(!read(&with_setting(&after, "context_text", false.into())).context_text);
+
+        let only_snippets = with_setting("[snippets]\nmicrophone = \"micro\"\n", "microphone", name.into());
         assert_eq!(read(&only_snippets).microphone, name);
+    }
+
+    #[test]
+    fn each_assistant_keeps_its_model() {
+        let models = BTreeMap::from([("claude", "claude-opus-5-5"), ("groq", "openai/gpt-oss-20b")]);
+        let text = with_setting("models = {}\n[snippets]\na = \"b\"\n", "models", toml::Value::from(models));
+        let config: Config = toml::from_str(&text).unwrap();
+        assert_eq!(config.models["groq"], "openai/gpt-oss-20b");
+        assert_eq!((config.models.len(), config.snippets.len()), (2, 1));
     }
 
     #[test]

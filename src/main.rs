@@ -1,17 +1,29 @@
 // No console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod acp;
 mod agent;
 mod audio;
+mod cloud;
 mod config;
 mod context;
 mod glass;
+mod i18n;
 mod island;
+mod journal;
+mod keys;
+mod mouse;
+mod orca;
+mod output;
 mod paste;
+mod place;
 mod polish;
 mod speech;
+mod tools;
+mod tray;
 mod voice;
 mod win;
+mod window;
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::*;

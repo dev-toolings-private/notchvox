@@ -45,6 +45,38 @@ pub fn polish(text: &str, snippets: &BTreeMap<String, String>, dictionary: &[Ent
     out
 }
 
+/// The order to send, said at the end: the text without it, and whether it was
+/// there. Only after a pause, which the transcription shows as punctuation: « dis-lui
+/// que je l'envoie » is not an order.
+pub fn take_send(text: &str) -> (String, bool) {
+    const ORDERS: [&str; 10] = [
+        "envoie le message",
+        "envoie-le",
+        "envoie ça",
+        "envoie",
+        "envoies",
+        "envoi",
+        "envoyer",
+        "send the message",
+        "send it",
+        "send",
+    ];
+    let end = |c: char| c.is_whitespace() || ".!…,;:".contains(c);
+    let said = text.trim_end_matches(end);
+    for order in ORDERS {
+        let start = said.chars().count().checked_sub(order.chars().count());
+        let Some(at) = start.and_then(|n| said.char_indices().map(|(at, _)| at).chain([said.len()]).nth(n)) else {
+            continue;
+        };
+        let before = said[..at].trim_end();
+        let paused = before.is_empty() || before.ends_with(['.', '!', '?', '…', ',', ';', ':']);
+        if paused && said[at..].to_lowercase() == order {
+            return (before.trim_end_matches([',', ';', ':', ' ']).to_string(), true);
+        }
+    }
+    (text.to_string(), false)
+}
+
 fn same(a: &str, b: &str) -> bool {
     !a.is_empty() && a.to_lowercase() == b.to_lowercase()
 }
@@ -82,6 +114,20 @@ mod tests {
 
     fn snippets() -> BTreeMap<String, String> {
         [("ma signature".to_string(), "Cordialement,\nKev".to_string())].into()
+    }
+
+    #[test]
+    fn an_order_to_send_is_heard_only_after_a_pause() {
+        let order = |text: &str| take_send(text);
+        assert_eq!(order("Lance les tests. Envoie."), ("Lance les tests.".into(), true));
+        assert_eq!(order("Lance les tests, envoie-le !"), ("Lance les tests".into(), true));
+        assert_eq!(order("C'est déjà prêt ? Envoie ça"), ("C'est déjà prêt ?".into(), true));
+        assert_eq!(order("Run the tests. Send it."), ("Run the tests.".into(), true));
+        // Alone, it sends what is already written.
+        assert_eq!(order("Envoie."), (String::new(), true));
+        for text in ["Dis-lui que je l'envoie.", "C'est toi qui envoies", "Vérifie l'envoi.", "Renvoie.", ""] {
+            assert_eq!(order(text), (text.into(), false));
+        }
     }
 
     #[test]

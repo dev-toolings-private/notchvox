@@ -1,33 +1,78 @@
+<img src="assets/logo.svg" width="96" alt="Logo de Murmure">
+
 # Murmure
 
 Une petite barre flottante pour Windows, à la voix :
 
 - **Dicter** : clique là où tu veux écrire (Orca, Claude Code, Slack…), appuie sur **Ctrl + Maj + Espace**, parle, puis réappuie. Le texte nettoyé est collé à cet endroit.
-- **Demander** : appuie sur **Ctrl + Alt + M**, pose ta question, puis réappuie. Claude répond dans la barre. Dans la fenêtre de Murmure, Ctrl + Maj + Espace pose aussi une question.
+- **Demander** : appuie sur **Ctrl + Alt + M**, pose ta question, puis réappuie. La réponse s'affiche dans la barre. Dans la fenêtre de Murmure, Ctrl + Maj + Espace pose aussi une question.
 
-Tu peux aussi maintenir le raccourci pendant que tu parles. Si l'un d'eux est déjà pris par un autre programme, Murmure en choisit un autre : passe la souris sur la barre pour voir les tiens.
+Sous la question, choisis qui répond, son modèle et son effort de réflexion, et active ou coupe la recherche web. On peut en changer en pleine conversation.
 
-La dictée passe par ton propre serveur : Parakeet, puis un LLM local qui nettoie le texte.
+### Envoyer le message
+
+Dans **Réglages → Envoi**, choisis ce qui envoie un message dicté :
+
+- **Au clic** : le texte s'écrit, puis un bouton « Envoyer » apparaît dans la barre.
+- **À la voix** : finis par « envoie » après une petite pause. « Envoie » tout seul envoie ce qui est déjà écrit.
+- **Direct** : Murmure appuie sur Entrée dès que le texte est écrit.
+
+Dans un terminal, Murmure regarde d'abord si un agent y tourne (Claude Code, Codex, Grok, OpenCode). S'il n'en voit pas, il écrit sur une seule ligne et n'appuie pas sur Entrée de lui-même : une phrase dictée ne doit pas devenir une commande.
+
+### Parler à un agent d'Orca
+
+Dans le menu de la barre, **Écrire dans** liste les agents qui tournent dans Orca avec leur projet, sur ce PC et sur tes serveurs reliés. Choisis-en un : tes dictées vont droit à lui, même si tu es dans une autre app. Sur « L'app active », le texte va là où est ton curseur, comme toujours.
+
+### Qui répond aux questions
+
+« Automatique » prend le premier disponible, dans cet ordre :
+
+1. **Claude Code**, **Codex**, **Grok** ou **OpenCode**, s'il est installé sur ce PC et connecté. Il répond avec ton compte : Murmure ne voit ni mot de passe ni jeton. Connecte-toi une fois avec `claude auth login`, `codex login`, `grok login` ou `opencode auth login`.
+2. **Ta clé API** Mistral, Groq ou OpenAI, la même que pour la dictée. Le fournisseur facture chaque question.
+3. **Ton serveur**, avec Gemma, qui ne cherche pas sur le web. Il lui faut une version de `murmure-voice` qui a la route `/v1/chat/completions`.
+
+La dictée n'a besoin d'aucun de ces assistants : une clé API ou ton serveur suffit.
+
+Tu peux aussi maintenir le raccourci pendant que tu parles. Si l'un d'eux est déjà pris par un autre programme, Murmure en choisit un autre : passe la souris sur la barre, puis sur un bouton, pour voir les tiens.
+
+Pour dicter sans clavier, clique sur « Dicter », ou choisis un bouton de souris dans **Réglages → Raccourcis**. Un clic lance la dictée, et le texte s'écrit quand tu te tais pendant 1,5 seconde. Si Murmure te coupe pendant que tu réfléchis, augmente `end_after_silence_ms`. Tu peux aussi garder le bouton de souris enfoncé pendant que tu parles.
+
+La voix est transcrite puis nettoyée par un fournisseur dont tu as la clé API (Mistral, Groq ou OpenAI), ou par ton propre serveur avec Parakeet et Gemma.
 
 ## Démarrer
 
-Murmure a besoin de son serveur vocal, qui tourne sur la machine du GPU : voir le dépôt privé [murmure-voice](https://github.com/dev-toolings-private/murmure-voice). Transfère son port, **8765**, et laisse ce terminal ouvert :
+```powershell
+make dev
+```
+
+Puis choisis qui transcrit ta voix : passe la souris sur la barre, clique sur l'icône de réglages, puis sur « Transcription ». L'icône est aussi en haut de la conversation.
+
+### Avec une clé API
+
+Clique sur Mistral, Groq ou OpenAI et colle ta clé. Murmure la vérifie, puis Windows la garde chiffrée dans ton gestionnaire d'identifiants ; elle n'est pas écrite dans un fichier. Pour l'effacer, rouvre ce champ et valide-le vide.
+
+Tu peux aussi copier [.env.example](.env.example) en `.env`, y coller ta clé et relancer Murmure depuis ce dossier. Ce fichier est exclu de git, mais la clé y est en clair ; il passe avant celle gardée par Windows.
+
+Seule une clé donnée à Murmure est utilisée : il ignore les variables d'environnement du PC, posées pour d'autres programmes. Avec plusieurs clés et aucun choix, l'ordre est Mistral, Groq, OpenAI.
+
+### Avec ton serveur
+
+Sans clé, Murmure utilise [murmure-voice](https://github.com/dev-toolings-private/murmure-voice), qui tourne sur la machine du GPU. Transfère son port, **8765** :
 
 ```powershell
 ssh -N -L 8765:127.0.0.1:8765 dev
 ```
 
-Pour ne plus y penser, ajoute cette ligne sous `Host dev` dans `~/.ssh/config` ; chaque `ssh dev` ouvrira le tunnel :
+S'il est allumé, il prend aussi le relais quand le fournisseur ne répond pas ou refuse la clé.
 
-```text
-LocalForward 8765 127.0.0.1:8765
-```
+## La fenêtre Murmure
 
-Puis, dans ce dossier :
+Clique sur l'icône de Murmure près de l'horloge, ou sur « Tous les réglages » dans le menu de la barre. Un clic droit sur l'icône propose aussi le diagnostic et de quitter Murmure. Elle a deux pages :
 
-```powershell
-make dev
-```
+- **Réglages** : le micro et son test, la transcription et les clés, la vie privée, les raccourcis, la langue de l'app (français ou anglais, celle de Windows au départ), les fichiers.
+- **Diagnostic** : où est passé le temps de la dernière dictée, ce qui a été entendu et écrit, et le journal. « Copier le diagnostic » n'emporte jamais ce que tu as dit. Tout est oublié à la fermeture de Murmure.
+
+`make debug` lance Murmure avec la page Diagnostic ouverte et garde le dernier enregistrement, pour l'écouter.
 
 ## Réglages
 
@@ -38,20 +83,26 @@ Dans `%APPDATA%\murmure\` :
 
 ### Le micro
 
-Passe la souris sur la barre et clique sur l'icône de réglages pour choisir ton micro. Sur « Automatique », Murmure prend un micro USB dès qu'il est branché, sans relancer l'app, et revient à celui de Windows quand il ne l'est plus.
+Passe la souris sur la barre et clique sur l'icône de réglages, puis sur « Micro ». Les barres bleues marquent ton choix. Sur « Automatique », Murmure prend un micro USB dès qu'il est branché, sans relancer l'app, et revient à celui de Windows quand il ne l'est plus.
 
-Avec le micro d'un casque Bluetooth, Windows passe ses écouteurs en qualité téléphone tant que le micro est ouvert. Murmure le ferme donc dès la fin de chaque phrase. L'ouvrir prend une à trois secondes : attends que « Le micro démarre… » disparaisse avant de parler. Un micro USB n'a aucun de ces deux défauts. `keep_mic_open = true` supprime l'attente d'un casque Bluetooth, mais son étouffé en permanence.
+Avec le micro d'un casque Bluetooth, Windows passe ses écouteurs en qualité téléphone tant que le micro est ouvert. Murmure le ferme donc dès la fin de chaque phrase. L'ouvrir prend une à trois secondes : attends que « Le micro démarre… » disparaisse avant de parler. Un micro USB n'a aucun de ces deux défauts.
+
+Pour enchaîner les phrases sans attendre, **Réglages → Micro → Garder le micro ouvert** le laisse ouvert 15 secondes, une minute, ou toujours. Les barres de Murmure restent bleues tant qu'il l'est, et le son de tes écouteurs reste étouffé pendant ce temps.
+
+Si Windows change la sortie audio au moment où le micro s'ouvre ou se ferme, Murmure remet celle d'avant. Il ne peut rien quand les écouteurs se déconnectent du PC.
 
 ## Ce qui sort de la machine
 
-| Quoi | Où |
-|---|---|
-| Voix dictée | ton serveur |
-| Texte dicté | le LLM de ton serveur |
-| Titre de la fenêtre et texte autour du curseur | le LLM de ton serveur. S'il utilisait un LLM cloud, seul le nom de l'app partirait |
-| Questions (le texte) | Claude, par ton Claude Code : il peut chercher sur le web, mais ne voit ni tes fichiers ni tes commandes. Si ton serveur est éteint, la voix passe par la reconnaissance en ligne de Windows |
+| Quoi | Avec une clé API | Avec ton serveur |
+|---|---|---|
+| Voix et texte dicté | le fournisseur choisi | ta machine |
+| Nom de l'app active | le fournisseur | ta machine |
+| Titre de la fenêtre et texte autour du curseur | jamais envoyés | ta machine |
+| Questions (le texte, et le début de la conversation si tu changes d'assistant) | celui qui répond : il peut chercher sur le web, mais ne voit ni tes fichiers ni tes commandes | pareil, ou ta machine si c'est ton serveur qui répond |
 
-Pendant que tu parles, la barre indique qui transcrit : **Local** (ton serveur) ou **En ligne** (Windows).
+Un enregistrement où personne ne parle n'est envoyé nulle part. Sans clé ni serveur, la voix des questions passe par la reconnaissance en ligne de Windows.
+
+Le menu de la barre dit qui transcrit et qui répond. Pendant la transcription, la barre affiche le nom du fournisseur ; avec ton serveur, elle n'en affiche aucun.
 
 ## Tester
 

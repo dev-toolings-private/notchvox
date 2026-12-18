@@ -12,9 +12,9 @@ APP := murmure.exe
 dev: stop
 	set RUST_BACKTRACE=1&& cargo run
 
-# Same, and keeps the last recording in %TEMP%\murmure-dernier-son.wav.
+# Same, with the Diagnostic page open and the last recording kept.
 debug: stop
-	set MURMURE_SAVE_AUDIO=1&& cargo run
+	set MURMURE_DEBUG=1&& set RUST_BACKTRACE=1&& cargo run
 
 stop:
 	@taskkill /F /IM $(APP) >nul 2>&1 && echo Murmure stopped || echo Murmure is not running

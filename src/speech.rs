@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::t;
 use windows::Foundation::TypedEventHandler;
 use windows::Globalization::Language;
 use windows::Media::SpeechRecognition::{
@@ -68,9 +69,7 @@ fn worker(language: String, commands: Receiver<Command>, events: Sender<Event>) 
     let session = match setup(&language, finals.clone(), events.clone()) {
         Ok(session) => Some(session),
         Err(err) => {
-            let _ = events.send(Event::Error(format!(
-                "Reconnaissance vocale Windows indisponible ({err}). Active « Reconnaissance vocale en ligne » dans Paramètres > Confidentialité > Voix, ou tape ta question."
-            )));
+            let _ = events.send(Event::Error(t!("speech.unavailable", error = err)));
             None
         }
     };
@@ -91,7 +90,7 @@ fn worker(language: String, commands: Receiver<Command>, events: Sender<Event>) 
                         let _ = events.send(Event::PrivacyRequired);
                     }
                     Err(err) => {
-                        let _ = events.send(Event::Error(format!("Impossible d'écouter : {}", err.message())));
+                        let _ = events.send(Event::Error(t!("speech.failed", error = err.message())));
                     }
                 }
             }
@@ -168,4 +167,3 @@ fn setup(
     std::mem::forget(recognizer);
     Ok(session)
 }
-

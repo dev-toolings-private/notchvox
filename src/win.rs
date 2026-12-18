@@ -12,7 +12,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -21,9 +22,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
-    SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 /// Space between the island and the taskbar at startup, in logical pixels.
@@ -46,9 +47,39 @@ impl Hwnd {
         HWND(self.raw as *mut _)
     }
 
+    /// A dark title bar, for an ordinary window.
+    pub fn dark_title_bar(self) {
+        let dark = 1i32;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd(),
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&raw const dark).cast(),
+                size_of::<i32>() as u32,
+            );
+        }
+    }
+
     /// The island has the keyboard: the user is writing to the agent.
     pub fn in_front(self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd() }
+    }
+
+    /// The window in front, when it belongs to another program.
+    pub fn of_another_app() -> Option<Self> {
+        let mut process = 0;
+        // SAFETY: both calls accept any window, even one that has just closed.
+        let front = unsafe { GetForegroundWindow() };
+        unsafe { GetWindowThreadProcessId(front, Some(&mut process)) };
+        (!front.is_invalid() && process != 0 && process != std::process::id()).then_some(Self { raw: front.0 as isize })
+    }
+
+    /// Gives it the keyboard. Windows accepts it from the program that has it.
+    pub fn bring_to_front(self) {
+        // SAFETY: the window may have closed: the call then fails.
+        unsafe {
+            let _ = SetForegroundWindow(self.hwnd());
+        }
     }
 
     /// Keeps the island out of the taskbar and Alt+Tab, and removes what

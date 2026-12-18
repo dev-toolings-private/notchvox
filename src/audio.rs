@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,14 +18,23 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{DeviceType, InterfaceType};
 
 use crate::config::Config;
+use crate::journal;
+use crate::output::{self, Moment};
+use crate::t;
 
-/// Sound kept from before the key press, with `keep_mic_open`.
+/// Sound kept from before the key press, when the microphone was still open.
 const PRE_ROLL: Duration = Duration::from_millis(300);
 
 /// Sound normally arrives every 10 ms. After this much nothing, the microphone is
 /// gone, whatever Windows says: AirPods that drop out only send a burst of
 /// « buffer overrun » errors, then silence.
 const STALLED: Duration = Duration::from_millis(700);
+/// Windows may move the sound while a headset changes over to its microphone, and
+/// again when it changes back.
+const SWITCHES: Duration = Duration::from_secs(4);
+const SWITCHES_BACK: Duration = Duration::from_secs(8);
+/// How long to wait for a microphone when there is none.
+const COMES_BACK: Duration = Duration::from_secs(5);
 
 /// Mono samples, -1.0 to 1.0, at the microphone's own rate.
 pub struct Chunk {
@@ -61,21 +70,52 @@ struct Out {
 pub struct Meter {
     /// Part of the name of the chosen microphone; empty to let `choose` decide.
     wanted: RefCell<String>,
-    keep_open: bool,
+    /// Seconds it stays open once nobody listens. `ALWAYS`: until Murmure quits.
+    stay: Arc<AtomicU64>,
     current: RefCell<Option<Arc<Opening>>>,
+}
+
+/// For `Meter::stay`.
+const ALWAYS: u64 = u64::MAX;
+
+fn stay(config: &Config) -> u64 {
+    if config.keep_mic_open { ALWAYS } else { config.mic_stays_seconds }
 }
 
 impl Meter {
     pub fn new(config: &Config) -> Self {
         let meter = Self {
             wanted: RefCell::new(config.microphone.trim().to_string()),
-            keep_open: config.keep_mic_open,
+            stay: Arc::new(AtomicU64::new(stay(config))),
             current: RefCell::default(),
         };
-        if meter.keep_open {
+        if stay(config) == ALWAYS {
             meter.open(None, false);
         }
         meter
+    }
+
+    /// The settings changed. A microphone that is open follows at once.
+    pub fn set_stay(&self, config: &Config) {
+        self.stay.store(stay(config), Ordering::Relaxed);
+        if stay(config) == ALWAYS {
+            self.open_idle();
+        }
+    }
+
+    /// Open, or still open, although nobody may be listening.
+    pub fn is_open(&self) -> bool {
+        self.live()
+    }
+
+    fn open_idle(&self) {
+        let busy = self.current.borrow().as_ref().is_some_and(|o| {
+            let out = o.out.lock().unwrap();
+            !out.closed && !out.leave
+        });
+        if !busy {
+            self.open(None, false);
+        }
     }
 
     /// Latest input level, 0.0 (silence) to 1.0 (loud).
@@ -122,10 +162,11 @@ impl Meter {
             out: Mutex::new(Out { sink, before: VecDeque::new(), metering, leave: false, heard: None, closed: false }),
         });
         *current = Some(opening.clone());
-        let (wanted, keep_open) = (self.wanted.borrow().clone(), self.keep_open);
+        let (wanted, stay) = (self.wanted.borrow().clone(), self.stay.clone());
         thread::spawn(move || {
-            if let Err(err) = run(&opening, &wanted, keep_open) {
-                eprintln!("murmure: micro indisponible: {err:#}");
+            let output = output::Guard::new();
+            if let Err(err) = run(&opening, &wanted, &stay, &output) {
+                journal::note(t!("journal.microphone", error = format_args!("{err:#}")));
                 opening.failed.store(true, Ordering::Relaxed);
             }
             opening.live.store(false, Ordering::Relaxed);
@@ -133,6 +174,13 @@ impl Meter {
             let mut out = opening.out.lock().unwrap();
             (out.sink, out.closed) = (None, true);
             out.before.clear();
+            drop(out);
+            // The headset goes back to its music, or comes back after a drop-out.
+            let closed = Instant::now();
+            while closed.elapsed() < SWITCHES_BACK {
+                output.check(Moment::Switching);
+                thread::sleep(Duration::from_millis(300));
+            }
         });
     }
 
@@ -154,8 +202,18 @@ impl Meter {
         if let Some(opening) = &*self.current.borrow() {
             opening.out.lock().unwrap().leave = true;
         }
-        if self.keep_open {
+        if self.stay.load(Ordering::Relaxed) == ALWAYS {
             self.open(None, false);
+        }
+    }
+}
+
+impl Drop for Meter {
+    /// Closing the window during a microphone test must not leave it open.
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(opening) = &*self.current.borrow() {
+            opening.out.lock().unwrap().leave = true;
         }
     }
 }
@@ -207,18 +265,32 @@ pub fn choose(list: &[Microphone], wanted: &str) -> Option<usize> {
     let usb = || list.iter().position(|m| m.kind == Kind::Usb);
     named().or_else(|| match default {
         Some(at) if list[at].kind != Kind::Wireless => Some(at),
-        _ => usb().or(default),
+        // Windows takes a while to name a default when a headset comes back:
+        // until then, any microphone is better than none.
+        _ => usb().or(default).or((!list.is_empty()).then_some(0)),
     })
 }
 
-fn run(opening: &Arc<Opening>, wanted: &str, keep_open: bool) -> anyhow::Result<()> {
-    let mut list = connected()?;
-    let names: Vec<Microphone> = list.iter().map(|(microphone, _)| microphone.clone()).collect();
-    let chosen = choose(&names, wanted).ok_or_else(|| anyhow::anyhow!("aucun micro branché"))?;
-    let device = list.swap_remove(chosen).1;
+fn run(opening: &Arc<Opening>, wanted: &str, stay: &AtomicU64, output: &output::Guard) -> anyhow::Result<()> {
+    // AirPods that dropped out come back by themselves after a few seconds.
+    let start = Instant::now();
+    let (mut list, chosen) = loop {
+        let list = connected()?;
+        let names: Vec<Microphone> = list.iter().map(|(microphone, _)| microphone.clone()).collect();
+        if let Some(chosen) = choose(&names, wanted) {
+            break (list, chosen);
+        }
+        let waited_for = opening.out.lock().unwrap().sink.is_some();
+        if !waited_for || start.elapsed() > COMES_BACK {
+            anyhow::bail!(t!("microphone.not_plugged"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+    let (Microphone { name, .. }, device) = list.swap_remove(chosen);
     let config = device.default_input_config()?;
     let rate = config.sample_rate();
     let channels = usize::from(config.channels()).max(1);
+    journal::opened(&name, rate);
 
     let lost = Arc::new(AtomicBool::new(false));
     let gone = lost.clone();
@@ -228,10 +300,10 @@ fn run(opening: &Arc<Opening>, wanted: &str, keep_open: bool) -> anyhow::Result<
         ErrorKind::Xrun if skipped => {}
         ErrorKind::Xrun => {
             skipped = true;
-            eprintln!("murmure: un peu de son perdu par le micro");
+            journal::note(t!("microphone.lost_sound"));
         }
         kind => {
-            eprintln!("murmure: erreur micro: {err}");
+            journal::note(t!("journal.microphone_error", error = err));
             // Glitches pass; a stream that is gone must end the recording.
             if matches!(kind, ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
                 gone.store(true, Ordering::SeqCst);
@@ -288,25 +360,41 @@ fn run(opening: &Arc<Opening>, wanted: &str, keep_open: bool) -> anyhow::Result<
             err_fn,
             None,
         )?,
-        other => anyhow::bail!("format audio non géré: {other:?}"),
+        other => anyhow::bail!(t!("microphone.format", format = format_args!("{other:?}"))),
     };
     stream.play()?;
+    let mut idle_since: Option<Instant> = None;
+    let opened = Instant::now();
+    let mut checked = opened;
     loop {
         thread::sleep(Duration::from_millis(30));
+        if checked.elapsed() > Duration::from_millis(300) {
+            checked = Instant::now();
+            output.check(if opened.elapsed() < SWITCHES { Moment::Switching } else { Moment::Steady });
+        }
         if lost.load(Ordering::SeqCst) {
-            anyhow::bail!("micro débranché");
+            anyhow::bail!(t!("microphone.unplugged"));
         }
         let mut out = opening.out.lock().unwrap();
         if out.heard.is_some_and(|at| at.elapsed() > STALLED) {
             drop(out);
-            anyhow::bail!("le micro a décroché");
+            anyhow::bail!(t!("microphone.dropped"));
         }
         let idle = out.sink.is_none() && !out.metering;
-        if idle && (out.leave || !keep_open) {
+        if !idle {
+            idle_since = None;
+            continue;
+        }
+        let idle_for = idle_since.get_or_insert_with(Instant::now).elapsed();
+        if out.leave || is_over(idle_for, stay.load(Ordering::Relaxed)) {
             out.closed = true;
             return Ok(());
         }
     }
+}
+
+fn is_over(idle: Duration, stay: u64) -> bool {
+    stay != ALWAYS && idle >= Duration::from_secs(stay)
 }
 
 /// RMS of the buffer, mapped to a perceptual 0..1 scale and smoothed.
@@ -389,6 +477,15 @@ impl Resampler {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_microphone_stays_as_long_as_asked() {
+        let config = |keep, seconds| Config { keep_mic_open: keep, mic_stays_seconds: seconds, ..Config::default() };
+        let over = |idle: u64, config: &Config| is_over(Duration::from_secs(idle), stay(config));
+        assert!(over(0, &Config::default()));
+        assert!(!over(14, &config(false, 15)) && over(15, &config(false, 15)));
+        assert!(!over(1_000_000, &config(true, 0)));
+    }
+
     fn microphone(name: &str, kind: Kind, default: bool) -> Microphone {
         Microphone { name: name.into(), kind, default }
     }
@@ -400,6 +497,8 @@ mod tests {
         let camera = microphone("Webcam", Kind::Usb, false);
         assert_eq!(choose(&[], ""), None);
         assert_eq!(choose(std::slice::from_ref(&airpods), ""), Some(0));
+        // Just reconnected, not yet Windows' default.
+        assert_eq!(choose(&[microphone("Casque (AirPods Pro)", Kind::Wireless, false)], ""), Some(0));
         assert_eq!(choose(&[airpods.clone(), elgato.clone()], ""), Some(1));
         // A choice made here wins, and is only set aside while it is unplugged.
         let all = [airpods.clone(), camera.clone(), elgato];

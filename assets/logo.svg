@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+<!-- Five bars of sound that also draw an M. -->
+<linearGradient id="g" x2="0" y2="1"><stop stop-color="#27aeec"/><stop offset="1" stop-color="#0b6ba3"/></linearGradient>
+<rect width="512" height="512" rx="115" fill="url(#g)"/>
+<g fill="#fff">
+  <rect x="76.8" y="102.4" width="47.1" height="307.2" rx="23.6"/>
+  <rect x="154.6" y="102.4" width="47.1" height="153.6" rx="23.6"/>
+  <rect x="232.4" y="199.7" width="47.1" height="153.6" rx="23.6"/>
+  <rect x="310.3" y="102.4" width="47.1" height="153.6" rx="23.6"/>
+  <rect x="388.1" y="102.4" width="47.1" height="307.2" rx="23.6"/>
+</g>
+</svg>

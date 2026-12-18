@@ -2,6 +2,15 @@
 # The personal dictionary goes next to it, in dictionary.txt: one term per line,
 # or `heard -> written`.
 
+# Who turns your voice into text. Empty: the first cloud provider you gave a key to
+# (mistral, then groq, then openai), else your own server. Or name one of them, or
+# "serveur". Keys are typed into the bar and kept by Windows, never in this file.
+provider = ""
+# Language of the app: fr, en, or empty for the one of Windows.
+interface = ""
+# Language you speak, for the cloud providers. Empty: they guess.
+language = "fr"
+
 # The voice server (murmure-voice), reached via: ssh -N -L 8765:127.0.0.1:8765 dev
 server_url = "http://127.0.0.1:8765"
 # Part of the microphone's name, or pick it in the bar. Empty: the Windows default,
@@ -11,6 +20,31 @@ microphone = ""
 # otherwise need 1 to 3 seconds. The price: Windows always shows the microphone in
 # use, and the headset stays in its low quality call mode (music sounds bad).
 keep_mic_open = false
+# Seconds it stays open after a recording, so that the next one starts at once.
+mic_stays_seconds = 0
+
+# Mouse button that dictates: back, forward, middle, or empty for none. Other apps no
+# longer receive it.
+mouse_button = ""
+# Silence that ends a dictation started with the mouse, in milliseconds. Raise it if
+# you are cut off while thinking.
+end_after_silence_ms = 1500
+
+# What sends a dictated message: "click" (a button, once it is written), "voice" (say
+# « envoie » at the end), or "direct" (as soon as it is written, in every app).
+send = "click"
+
+# Who answers your questions. Empty: the first one there, in this order: claude, codex,
+# grok, opencode (installed on this PC, with the account they are signed in to), then
+# mistral, groq, openai (with your API key, billed per question), then serveur.
+assistant = ""
+# The model and the effort of each (low, medium, high, xhigh, max). Keep each on one
+# line: models = { claude = "claude-opus-5-5", grok = "grok-4.7" }
+models = {}
+efforts = {}
+# Whether they may search the web.
+web = true
+
 # Delay after writing the clipboard, before Ctrl+V (Chromium / Electron read it late).
 paste_delay_ms = 40
 # Delay after the paste, before restoring the previous clipboard. Too short, and

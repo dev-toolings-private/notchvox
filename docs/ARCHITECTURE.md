@@ -11,9 +11,20 @@ Windows app only. The voice server lives in its own private repository, [dev-too
 
 If the connection drops, the recording is sent again in full. If the server is away, the island says so at once. A server whose speech model did not load is refused: its stand-in would make words up.
 
-A question (Ctrl + Alt + M, the microphone button, or the dictation shortcut while writing in the island) takes the same path without cleanup or context, then goes to Claude. When the server is away it falls back to Windows' online recognizer.
+A question (Ctrl + Alt + M, the microphone button, or the dictation shortcut while writing in the island) takes the same path without cleanup or context, then goes to an assistant. When the server is away it falls back to Windows' online recognizer.
 
-The app uses `GET /health`, `PUT /v1/dictionary` and the WebSocket `/v1/transcribe/ws`. The server listens on its own loopback, port 8765, reached through an SSH tunnel.
+## Who transcribes
+
+`voice.rs` takes one of two ways, chosen in the bar (`provider` in `config.toml`):
+
+- **A cloud provider** (`cloud.rs`), by default as soon as one has a key. The whole clip is sent at the end, so there is no live preview; then the provider's chat model cleans the text up, only when it needs it. The spoken language is stated, which Parakeet does not allow.
+- **Our server**, otherwise. It also takes over when the provider fails, if it is up; the user is told.
+
+`PROVIDERS` holds everything that differs between providers. Keys come from `.env` in the folder Murmure is started from, else from the Windows Credential Manager (`keys.rs`). The cleanup prompt, `src/prompt_fr.txt`, is a copy of the server's: change both.
+
+Mistral's newer Transcribe 3 is not used on purpose: it is a preview, and their terms allow training on what preview models receive (read on 2026-12-18).
+
+With our server, the app uses `GET /health`, `PUT /v1/dictionary` and the WebSocket `/v1/transcribe/ws`. The server listens on its own loopback, port 8765, reached through an SSH tunnel.
 
 ## App context
 
@@ -25,7 +36,8 @@ At key-down the app reads, on its own thread, the focused app's exe name, its wi
 | `context_exclude` apps (password managers, terminals): app name only | app |
 | Strings that look like tokens: replaced by `…` | app |
 | Reads stop at the edges of the focused field (Chromium ranges cover the whole page) | app |
-| Cloud LLM, fallback included: app name only, unless `llm.context_to_cloud: true` | server |
+| Cloud provider: app name only | app |
+| Our server with a cloud LLM: app name only, unless `VOICE_LLM__CONTEXT_TO_CLOUD=true` | server |
 | Never logged (`ctx=none/app/text` only), never stored | both |
 
 "Local" means `openai_compat` with a loopback or private-network `base_url`. `skip_if_clean` still skips the LLM, except when a name in the context looks like a word the ASR spelled differently (« Cloé » / « Chloé »).
@@ -39,16 +51,43 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 | File | Role |
 |---|---|
 | `island.rs` | the floating bar and its states |
-| `voice.rs` | one recording: microphone → server → paste or question |
+| `tray.rs` | the icon by the clock and its menu |
+| `window.rs`, `journal.rs` | the ordinary window (settings, diagnostic); the messages and timings it shows |
+| `voice.rs` | one recording: microphone → provider or server → paste or question |
+| `cloud.rs`, `keys.rs` | the cloud providers; their API keys |
 | `audio.rs` | microphone, level meter, resampling |
 | `context.rs` | focused app and text around the caret |
-| `paste.rs`, `polish.rs` | Ctrl+V; snippets and dictionary |
+| `paste.rs`, `polish.rs` | Ctrl+V and Enter; snippets, dictionary, « envoie » at the end |
+| `place.rs` | what the window in front is: an app, a bare terminal, a terminal with an agent |
+| `orca.rs` | the agents running in Orca, and writing straight to them |
 | `speech.rs` | Windows recognizer, fallback for questions |
-| `agent.rs` | questions to Claude, through the installed Claude Code (web search only) |
+| `mouse.rs` | the mouse button that dictates |
+| `i18n.rs`, `locales/*.toml` | every text of the app, one file per language |
+| `agent.rs` | who answers the questions, with which model; the conversation |
+| `tools.rs`, `acp.rs` | Claude Code, Codex, Grok and OpenCode, as installed on the PC; the protocol OpenCode speaks |
 
 - A shortcut that another program owns is replaced by the next one on the list; the bar shows the real ones.
 - The microphone closes as soon as a recording ends. While a Bluetooth headset has its microphone on, Windows plays everything in it at phone quality; opening it takes 1 to 3 s (measured on AirPods Pro, at 8 kHz), and what is said meanwhile is lost.
 - A USB microphone has neither problem. `audio::choose` prefers it to a wireless headset, looks again at every recording, and respects a choice made in the bar or in Windows.
-- `make debug` keeps the last recording in `%TEMP%\murmure-dernier-son.wav`, to hear what the microphone really sends. Otherwise no sound is written to disk.
+- `make debug` opens the Diagnostic page and keeps the last recording in `%TEMP%\murmure-dernier-son.wav`, to hear what the microphone really sends. Otherwise no sound is written to disk.
+- What was said is shown on the Diagnostic page and kept in memory only. `journal::note` messages must never contain it: they go to the terminal and into « Copier le diagnostic ».
+- The bar works on its own window through `Island::in_own_window`, never `update_in`: GPUI attaches an entity to the last window that drew it, and closing the ordinary window used to stop the bar for good.
+- The ordinary window's look follows [Monocode](https://github.com/hardbeat920/monocode)'s native app (MIT), without its code: the desktop blurred by Windows under a dark tint, one ink at several strengths (`ink` in `window.rs`), no system title bar, groups split by hairlines.
+- `build.rs` puts `assets/murmure.ico` into the executable, as icon 1: windows and the icon by the clock both use it. `assets/logo.svg` is the drawing.
+- Web pages can carry orders for whoever reads them, so an assistant gets the web and nothing else. Claude Code and Grok get a list of allowed tools. Codex gets its command tool turned off and a read-only sandbox; a version without that switch is refused. OpenCode gets an agent of our own whose rules deny everything else, and `acp.rs` refuses every permission.
+- Grok speaks ACP too, but its tools can only be taken away on its command line. Codex has no ACP of its own.
+- Each assistant keeps its own conversation. When another one takes over, it is told the last ten exchanges.
+- OpenCode 2.6.4 was tried for real: questions, follow-ups, web, and a failed attempt to read a file. OpenCode 1, whose settings have other names, was only written from its documentation.
+- A language is a file in `locales/` and a line in `i18n::LANGUAGES`. Tests fail when a text or a `{name}` is missing, or when a text is no longer used. The instructions given to the assistants and to the cleanup stay in French: they are not shown, and ask to answer in the language of the question.
+- `mouse.rs` installs a `WH_MOUSE_LL` hook, only while a button is chosen, on a thread that does nothing else. It keeps that button from the other apps and lets everything else through.
+- A dictation started by a click has no key to release. The session ends it (`Event::Ended`) after `end_after_silence_ms` without sound, once at least 250 ms were spoken, or after 8 s when nobody speaks. In a room louder than `Silence::LOUDEST_QUIET` it never sees silence: a second click ends it. The keyboard shortcut does not use this: whoever taps it taps it again.
+- A click gives the keyboard to the bar (GPUI answers `MA_ACTIVATE`). `Island::give_focus_back` returns it to the app behind before a dictation and before its paste.
+- `orca.rs` goes through `orca.exe` (`host list`, `terminal list`, `terminal send`), about 0.7 s each. Only terminals with an `agentIdentity` are offered. Without Enter, a text of several lines is marked as pasted (`ESC [200~`), and no other control character gets through. The text is an argument of that command: programs of the same Windows session can see it.
+- `place.rs` knows an agent by the window's title, by the processes below the terminal when it has a single tab, or by the bottom of its screen, read through UI Automation in about 30 ms. That text is never sent, logged nor kept. Tried with Claude Code in Windows Terminal, and with a bare `cmd`.
+- An agent is recognised by its terminal, not by its title, which it changes as it works. Its project comes from Orca (`worktree list`, `project list`): a copy made for a branch has a folder of another name.
+- `Meter::stay` keeps the microphone open between two recordings. Measured on AirPods Pro: 2.9 s to open it, 6 ms to use it again.
+- Windows changes the sound output when a Bluetooth headset leaves and when it comes back (`Microsoft-Windows-Audio/Operational`, event 65). Opening the microphone did not when checked on 2026-12-18, with the AirPods as the output.
+- `output.rs` puts the output back when Windows moves it in the 4 s after the microphone opens or the 8 s after it closes, once. A device that has just arrived is followed instead. Reading is documented, changing goes through `IPolicyConfig`, which is not.
+- Enter after a paste waits for `clipboard_restore_ms`: it must not overtake the text.
 - A lock file keeps a second copy from starting: both would paste.
 - `SendInput` cannot type into a window running as administrator. Windows does not report it: nothing is pasted there.
