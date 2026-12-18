@@ -1,0 +1,32 @@
+# Copy to %APPDATA%\murmure\config.toml. Every line is optional.
+# The personal dictionary goes next to it, in dictionary.txt: one term per line,
+# or `heard -> written`.
+
+# The voice server (murmure-voice), reached via: ssh -N -L 8765:127.0.0.1:8765 dev
+server_url = "http://127.0.0.1:8765"
+# Part of the microphone's name, or pick it in the bar. Empty: the Windows default,
+# except that a USB microphone is preferred to a Bluetooth headset.
+microphone = ""
+# true: the microphone never closes, so dictation starts at once. Bluetooth headsets
+# otherwise need 1 to 3 seconds. The price: Windows always shows the microphone in
+# use, and the headset stays in its low quality call mode (music sounds bad).
+keep_mic_open = false
+# Delay after writing the clipboard, before Ctrl+V (Chromium / Electron read it late).
+paste_delay_ms = 40
+# Delay after the paste, before restoring the previous clipboard. Too short, and
+# Electron apps (Orca, Slack, VS Code) paste the previous clipboard instead.
+clipboard_restore_ms = 500
+
+# Send the focused app's name, so cleanup can adapt to it.
+context_app = true
+# Also send the window title and the text around the caret, so names are spelled
+# like in your document. Password fields are never read. The server shows this to a
+# local LLM only, unless it sets VOICE_LLM__CONTEXT_TO_CLOUD=true.
+context_text = true
+# Apps whose title and text are never read. Uncomment to replace the default list
+# (password managers and terminals).
+# context_exclude = ["1password.exe", "keepassxc.exe", "windowsterminal.exe"]
+
+# Say the trigger, get the text.
+# [snippets]
+# "ma signature" = "Cordialement,\nKev"

@@ -1,0 +1,255 @@
+//! Win32 helpers. GPUI can resize a window but not move it, so the island
+//! sizes and drags itself with the Win32 API.
+//!
+//! The island grows and shrinks around an anchor: the bottom centre of the
+//! window. It starts above the taskbar, in the middle of the screen; once the
+//! user drags it somewhere else, it stays there.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+    DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    SetWindowRgn,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
+    SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+};
+
+/// Space between the island and the taskbar at startup, in logical pixels.
+const BOTTOM_MARGIN: f32 = 14.0;
+
+#[derive(Clone, Copy)]
+pub struct Hwnd {
+    raw: isize,
+}
+
+impl Hwnd {
+    pub fn from_window(window: &impl HasWindowHandle) -> Option<Self> {
+        match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(Self { raw: h.hwnd.get() }),
+            _ => None,
+        }
+    }
+
+    pub fn hwnd(self) -> HWND {
+        HWND(self.raw as *mut _)
+    }
+
+    /// The island has the keyboard: the user is writing to the agent.
+    pub fn in_front(self) -> bool {
+        unsafe { GetForegroundWindow() == self.hwnd() }
+    }
+
+    /// Keeps the island out of the taskbar and Alt+Tab, and removes what
+    /// Windows 11 adds around every window (1px border, rounded corners,
+    /// shadow): the island draws its own shapes on a see-through window.
+    pub fn make_tool_window(self) {
+        unsafe {
+            let hwnd = self.hwnd();
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let style = (style | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+
+            let no_border: u32 = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &no_border as *const _ as *const _,
+                size_of::<u32>() as u32,
+            );
+            let square = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &square as *const _ as *const _,
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+            let no_frame = DWMNCRP_DISABLED;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &no_frame as *const _ as *const _,
+                size_of::<DWMNCRENDERINGPOLICY>() as u32,
+            );
+        }
+    }
+
+    /// Makes the window follow the mouse until the left button is released.
+    /// Call it on left mouse down.
+    ///
+    /// It runs on its own thread rather than through Windows' title-bar drag
+    /// (`WM_NCLBUTTONDOWN`): that one runs a modal message loop inside the
+    /// call, so inside GPUI's mouse handler, and the first timer to fire there
+    /// (the input's blinking cursor) panics on the already borrowed `App`.
+    pub fn start_drag(self) {
+        static DRAGGING: AtomicBool = AtomicBool::new(false);
+        if DRAGGING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        std::thread::spawn(move || {
+            self.follow_mouse();
+            DRAGGING.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn follow_mouse(self) {
+        let hwnd = self.hwnd();
+        let (mut grab, mut window) = (POINT::default(), RECT::default());
+        unsafe {
+            if GetCursorPos(&mut grab).is_err() || GetWindowRect(hwnd, &mut window).is_err() {
+                return;
+            }
+            // Where the mouse holds the island, from its bottom centre, in
+            // logical pixels: stays right when a monitor has another scale.
+            let scale = self.scale();
+            let hold_x = (grab.x - (window.left + window.right) / 2) as f32 / scale;
+            let hold_y = (grab.y - window.bottom) as f32 / scale;
+            // The physical button that acts as the left one.
+            let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+
+            let mut last = grab;
+            while GetAsyncKeyState(button.0 as i32) < 0 {
+                let mut cursor = POINT::default();
+                if GetCursorPos(&mut cursor).is_ok() && cursor != last {
+                    if GetWindowRect(hwnd, &mut window).is_err() {
+                        return;
+                    }
+                    let scale = self.scale();
+                    let x = cursor.x - (hold_x * scale).round() as i32 - (window.right - window.left) / 2;
+                    let y = cursor.y - (hold_y * scale).round() as i32 - (window.bottom - window.top);
+                    if SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
+                        return;
+                    }
+                    last = cursor;
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+    }
+
+    fn work_area(self) -> RECT {
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd(), MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                info.rcWork
+            } else {
+                RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+            }
+        }
+    }
+
+    /// Physical pixels per logical pixel on the window's current monitor.
+    pub fn scale(self) -> f32 {
+        unsafe { GetDpiForWindow(self.hwnd()).max(96) as f32 / 96.0 }
+    }
+
+    /// The point the island grows around, in physical pixels: its current
+    /// bottom centre (wherever the user dragged it), or with `initial`, just
+    /// above the taskbar in the middle of the screen.
+    pub fn anchor(self, initial: bool) -> (i32, i32) {
+        unsafe {
+            let mut current = RECT::default();
+            if !initial && GetWindowRect(self.hwnd(), &mut current).is_ok() {
+                return ((current.left + current.right) / 2, current.bottom);
+            }
+        }
+        let work = self.work_area();
+        ((work.left + work.right) / 2, work.bottom - (BOTTOM_MARGIN * self.scale()).round() as i32)
+    }
+
+    /// Sizes the window to `width` x `height` logical pixels and moves it so
+    /// its bottom centre sits on `anchor`, kept inside the screen, in one call
+    /// (GPUI picks the new size up from WM_SIZE).
+    pub fn place(self, anchor: (i32, i32), width: f32, height: f32) {
+        let scale = self.scale();
+        let work = self.work_area();
+        // Windows keeps an invisible frame around the client area: add it so
+        // GPUI gets exactly `width` x `height` to draw in.
+        let (frame_w, frame_h) = self.frame_size();
+        let w = (width * scale).round() as i32 + frame_w;
+        let h = (height * scale).round() as i32 + frame_h;
+        let x = (anchor.0 - w / 2).clamp(work.left, (work.right - w).max(work.left));
+        let y = (anchor.1 - h).clamp(work.top, (work.bottom - h).max(work.top));
+        unsafe {
+            let _ = SetWindowPos(self.hwnd(), Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+
+    /// Window size minus client size, in physical pixels.
+    fn frame_size(self) -> (i32, i32) {
+        let (mut window, mut client) = (RECT::default(), RECT::default());
+        unsafe {
+            if GetWindowRect(self.hwnd(), &mut window).is_err() || GetClientRect(self.hwnd(), &mut client).is_err() {
+                return (0, 0);
+            }
+        }
+        (
+            (window.right - window.left) - (client.right - client.left),
+            (window.bottom - window.top) - (client.bottom - client.top),
+        )
+    }
+
+    /// Whether the mouse is over a `width` x `height` logical-pixel rectangle
+    /// bottom-centred in the client area (the shape `set_region` uses).
+    pub fn cursor_over(self, width: f32, height: f32) -> bool {
+        let scale = self.scale();
+        unsafe {
+            let hwnd = self.hwnd();
+            let mut client = RECT::default();
+            let mut origin = POINT { x: 0, y: 0 };
+            let mut cursor = POINT::default();
+            if GetClientRect(hwnd, &mut client).is_err()
+                || !ClientToScreen(hwnd, &mut origin).as_bool()
+                || GetCursorPos(&mut cursor).is_err()
+            {
+                return false;
+            }
+            let w = (width * scale).round() as i32;
+            let h = (height * scale).round() as i32;
+            let left = origin.x + (client.right - w) / 2;
+            let top = origin.y + client.bottom - h;
+            (left..left + w).contains(&cursor.x) && (top..origin.y + client.bottom).contains(&cursor.y)
+        }
+    }
+
+    /// Limits the window's clickable area to a `width` x `height`
+    /// logical-pixel rectangle, bottom-centred in the client area. Clicks
+    /// outside it go to the windows behind the island. The window is
+    /// see-through anyway, so the rectangle does not need rounded corners
+    /// (rounding it clipped the shapes inside).
+    pub fn set_region(self, width: f32, height: f32) {
+        let scale = self.scale();
+        unsafe {
+            let hwnd = self.hwnd();
+            let (mut window, mut client) = (RECT::default(), RECT::default());
+            if GetWindowRect(hwnd, &mut window).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+                return;
+            }
+            // Client origin, relative to the window's top-left corner.
+            let mut origin = POINT { x: 0, y: 0 };
+            let _ = ClientToScreen(hwnd, &mut origin);
+            let (ox, oy) = (origin.x - window.left, origin.y - window.top);
+
+            let margin = (4.0 * scale).round() as i32;
+            let w = (width * scale).round() as i32 + 2 * margin;
+            let h = (height * scale).round() as i32 + margin;
+            let left = ox + (client.right - w) / 2;
+            let top = oy + client.bottom - h;
+            let region = CreateRectRgn(left, top, left + w, oy + client.bottom);
+            // The window owns the region from here on.
+            let _ = SetWindowRgn(hwnd, Some(region), true);
+        }
+    }
+}

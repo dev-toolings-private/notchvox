@@ -1,0 +1,20 @@
+# Same behaviour from PowerShell, cmd and Git Bash.
+SHELL := cmd.exe
+.SHELLFLAGS := /C
+
+APP := murmure.exe
+
+.DEFAULT_GOAL := dev
+.PHONY: dev debug stop
+
+# Stops the running island (Windows locks its .exe during a build), then
+# builds and runs it in this terminal, with its logs.
+dev: stop
+	set RUST_BACKTRACE=1&& cargo run
+
+# Same, and keeps the last recording in %TEMP%\murmure-dernier-son.wav.
+debug: stop
+	set MURMURE_SAVE_AUDIO=1&& cargo run
+
+stop:
+	@taskkill /F /IM $(APP) >nul 2>&1 && echo Murmure stopped || echo Murmure is not running

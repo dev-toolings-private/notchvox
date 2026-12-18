@@ -1,0 +1,5 @@
+# gpui-macros 0.3.0 (pulled in by gpui-kit) uses `str::trim_prefix`, which is
+# not stable in Rust 1.99. Nightly already has it; switch back to `stable`
+# once a stable release includes it.
+[toolchain]
+channel = "nightly"

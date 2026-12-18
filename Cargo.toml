@@ -1,0 +1,25 @@
+[package]
+name = "murmure"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+arboard = { version = "3.7", default-features = false }
+cpal = "0.18"
+global-hotkey = "0.11"
+gpui-kit = "1.0.0"
+raw-window-handle = "0.6"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2"
+tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
+ureq = { version = "3.6.0", features = ["json"] }
+windows = { version = "0.101", features = ["Foundation", "Foundation_Collections", "Globalization", "Media_SpeechRecognition", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "UI_Composition", "UI_Composition_Desktop", "System", "Win32_System_WinRT", "Win32_System_WinRT_Composition"] }
+windows-numerics = "0.101.0"
+
+# GPUI's Direct3D renderer with a one-word change ("MURMURE PATCH" in
+# directx_renderer.rs): it draws in the window's top composition layer, so the
+# glass can sit in the one below.
+[patch.crates-io]
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
