@@ -467,12 +467,6 @@ fn opencode_settings(version: &str, system: &str, web: bool) -> Value {
 
 fn codex_models(catalog: &Value) -> Vec<Model> {
     let listed = |m: &&Value| m["visibility"] == "list";
-    let old = |m: &&Value| {
-        let about = m["description"].as_str().unwrap_or_default();
-        about.contains("Legacy") || about.contains("Previous generation")
-    };
-    let all: Vec<&Value> = catalog["models"].as_array().into_iter().flatten().filter(listed).collect();
-    let recent: Vec<&Value> = all.iter().copied().filter(|m| !old(m)).collect();
     let model = |m: &Value| {
         let id = m["slug"].as_str()?;
         let levels = m["supported_reasoning_levels"].as_array().into_iter().flatten();
@@ -480,10 +474,9 @@ fn codex_models(catalog: &Value) -> Vec<Model> {
         let tiers = m["service_tiers"].as_array().cloned().unwrap_or_default();
         let has = |speed: &&str| tiers.iter().any(|tier| tier["id"].as_str() == codex_tier(speed));
         let speeds = SPEEDS.into_iter().filter(has).collect();
-        let name = m["display_name"].as_str().unwrap_or(id);
-        Some(Model { speeds, ..Model::new(id, name, openai_says(id), &efforts) })
+        Some(Model { speeds, ..Model::new(id, &openai_name(id), openai_says(id), &efforts) })
     };
-    (if recent.is_empty() { all } else { recent }).into_iter().filter_map(model).collect()
+    catalog["models"].as_array().into_iter().flatten().filter(listed).filter_map(model).collect()
 }
 
 /// What Codex calls a speed of ours.
@@ -493,6 +486,14 @@ fn codex_tier(speed: &str) -> Option<&'static str> {
         "ultrafast" => Some("ultrafast"),
         _ => None,
     }
+}
+
+/// « gpt-6.2-sol » is « GPT-6.2 Sol », as in its own apps.
+pub fn openai_name(id: &str) -> String {
+    let Some(rest) = id.strip_prefix("gpt-") else { return id.to_string() };
+    let mut words = rest.split('-');
+    let version = words.next().unwrap_or_default();
+    words.fold(format!("GPT-{version}"), |name, word| format!("{name} {}", capital(word)))
 }
 
 /// OpenAI names its sizes the same way from one version to the next.
@@ -649,16 +650,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_lists_its_recent_models() {
+    fn codex_lists_the_models_of_its_app() {
         let catalog = json!({ "models": [
             { "slug": "gpt-9-sol", "display_name": "GPT-9-Sol", "visibility": "list", "description": "Fast",
               "supported_reasoning_levels": [{ "effort": "low" }, { "effort": "ultra" }] },
-            { "slug": "gpt-8-sol", "visibility": "list", "description": "Previous generation model" },
+            { "slug": "gpt-8.1-sol", "visibility": "list", "description": "Previous generation model" },
             { "slug": "review", "visibility": "hide", "description": "" },
         ]});
         let models = codex_models(&catalog);
-        assert_eq!(models.len(), 1);
-        assert_eq!((models[0].id.as_str(), models[0].name.as_str()), ("gpt-9-sol", "GPT-9-Sol"));
+        assert_eq!((models.len(), models[1].name.as_str()), (2, "GPT-8.1 Sol"));
+        assert_eq!((models[0].id.as_str(), models[0].name.as_str()), ("gpt-9-sol", "GPT-9 Sol"));
         // Only the efforts the bar knows how to name.
         assert_eq!(models[0].efforts, ["low"]);
         assert!(models[0].says.contains("équilibre"));

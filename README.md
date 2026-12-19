@@ -2,12 +2,21 @@
 
 # Murmure
 
-Une petite barre flottante pour Windows, à la voix :
+Une petite île en haut de l'écran Windows, à la voix :
 
 - **Dicter** : clique là où tu veux écrire (Orca, Claude Code, Slack…), appuie sur **Ctrl + Maj + Espace**, parle, puis réappuie. Le texte nettoyé est collé à cet endroit.
-- **Demander** : appuie sur **Ctrl + Alt + M**, pose ta question, puis réappuie. La réponse s'affiche dans la barre. Dans la fenêtre de Murmure, Ctrl + Maj + Espace pose aussi une question.
+- **Demander** : appuie sur **Ctrl + Alt + M**, pose ta question, puis réappuie. La réponse arrive dans un petit panneau, sous l'île. Quand ce panneau est devant, Ctrl + Maj + Espace pose aussi une question.
 
-Sous la question, choisis qui répond, son modèle et son effort de réflexion, et active ou coupe la recherche web. On peut en changer en pleine conversation.
+### Placer la barre
+
+**Réglages → Barre** propose :
+
+- **Île en haut** (au départ) : une languette noire collée au bord de l'écran. Elle s'ouvre quand la souris s'y arrête.
+- **Île en bas** : la même, posée sur la barre des tâches.
+- **Flottante** : une capsule de verre, où tu veux.
+- **Cachée** : rien à l'écran tant que tu ne dictes pas. Les raccourcis marchent toujours.
+
+Fais glisser l'île pour la déplacer le long de son bord. Elle disparaît quand une app est en plein écran.
 
 ### Envoyer le message
 
@@ -65,19 +74,17 @@ ssh -N -L 8765:127.0.0.1:8765 dev
 
 S'il est allumé, il prend aussi le relais quand le fournisseur ne répond pas ou refuse la clé.
 
-## La fenêtre Murmure
+## Le panneau de conversation
 
-Clique sur l'icône de Murmure près de l'horloge, ou sur « Conversations » dans le menu de la barre. Un clic droit sur l'icône propose aussi le diagnostic et de quitter Murmure. Elle a trois pages :
+Clique sur la bulle de l'île, ou sur l'icône de Murmure près de l'horloge. Un clic droit sur l'icône propose aussi le diagnostic et de quitter Murmure. Le panneau reste au-dessus des autres fenêtres : l'épingle, en haut, l'en empêche. Échap le ferme, la conversation est gardée. Il a trois pages :
 
-- **Conversations** : tes questions et leurs réponses, celles de la barre comprises. Écris ta question (Maj + Entrée va à la ligne) ou clique sur le micro : elle part quand tu te tais. Le nom du modèle, à gauche, ouvre le choix de l'assistant, du modèle, de l'effort et de la vitesse ; tape quelques lettres pour chercher. Demande « un schéma » et il est dessiné dans la réponse : passe la souris dessus pour l'ouvrir en grand. « Coller dans… » écrit la réponse dans l'app où tu étais, ou chez l'agent choisi dans « Écrire dans », sans l'envoyer.
-- **Réglages** : le micro et son test, la transcription et les clés, la vie privée, les raccourcis, la langue de l'app (français ou anglais, celle de Windows au départ), les fichiers.
+- **Conversations** : tes questions et leurs réponses, celles de la barre comprises. Écris ta question (Maj + Entrée va à la ligne) ou clique sur le micro : elle part quand tu te tais. Le nom du modèle, près du micro, ouvre le curseur d'effort et l'éclair de vitesse ; là, clique sur le nom pour changer de modèle, ou d'assistant avec les logos du bas. Une petite clé marque les modèles facturés à la question. Avec une clé OpenAI, la liste est celle que ta clé ouvre. Demande « un schéma » et il est dessiné dans la réponse : passe la souris dessus pour l'ouvrir en grand, dans Murmure. « Coller dans… » écrit la réponse dans l'app où tu étais, ou chez l'agent choisi dans « Écrire dans », sans l'envoyer.
+- **Réglages** : la place de la barre, le micro et son test, la transcription et les clés, la vie privée, les raccourcis, la langue de l'app (français ou anglais, celle de Windows au départ), les fichiers.
 - **Diagnostic** : où est passé le temps de la dernière dictée, ce qui a été entendu et écrit, et le journal. « Copier le diagnostic » n'emporte jamais ce que tu as dit. Tout est oublié à la fermeture de Murmure.
 
-Le bouton en haut à gauche, ou **Ctrl + B**, ouvre et ferme la barre latérale. « Chercher » y retrouve un mot dans toutes tes conversations. Rétrécis la fenêtre pour la garder à côté d'Orca.
+Le bouton en haut à gauche, ou **Ctrl + B**, ouvre et ferme l'historique. « Chercher » y retrouve un mot dans toutes tes conversations. Tire un bord du panneau, ou double-clique en haut, pour l'agrandir : l'historique vient alors à côté.
 
-L'éclair « Rapide » n'apparaît que pour les modèles qui l'ont. Il coûte plus : Claude le facture en plus de l'abonnement, sur des crédits à activer dans ton compte ; Codex use ton quota plus vite. La fenêtre et la barre reviennent là où tu les as laissées.
-
-Dans la barre, l'icône de fenêtre en haut d'une réponse continue la conversation en grand.
+L'éclair « Rapide » n'apparaît que pour les modèles qui l'ont. Il coûte plus : Claude le facture en plus de l'abonnement, sur des crédits à activer dans ton compte ; Codex use ton quota plus vite. Le panneau et la barre reviennent là où tu les as laissés.
 
 `make debug` lance Murmure avec la page Diagnostic ouverte et garde le dernier enregistrement, pour l'écouter.
 

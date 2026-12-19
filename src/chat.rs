@@ -2,13 +2,14 @@
 //! read, and the place where one types or speaks. A part of `window.rs`.
 //!
 //! The surfaces are those of the bar's panel: smoked glass, a raised card to write in,
-//! chips, and a white button. The thread and the choice of a model are laid out like
-//! T3 Code's (MIT, github.com/pingdotgg/t3code).
+//! chips, and a white button. The thread is laid out like T3 Code's (MIT,
+//! github.com/pingdotgg/t3code); the choice of a model and its effort, like Codex's app.
 
 use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
 
 use super::*;
-use crate::agent::{Failure, Model};
+use crate::agent::{Asking, Failure, Model};
 use crate::answer;
 use crate::history::{self, Asked, Exchange, Title};
 use crate::island::{
@@ -17,9 +18,21 @@ use crate::island::{
 
 /// The column that is read, and the composer under it.
 const COLUMN: f32 = 736.0;
-/// The list of models, and the efforts beside it.
-const PICKER: (f32, f32) = (552.0, 412.0);
-const RAIL: f32 = 48.0;
+/// The effort of the model, then the list of models in its place.
+const PICKER: f32 = 264.0;
+const LIST_H: f32 = 480.0;
+/// The slider: its length, its height, and the white button that slides.
+const TRACK: f32 = 238.0;
+const TRACK_H: f32 = 26.0;
+const KNOB: f32 = 30.0;
+const GLIDE: Duration = Duration::from_millis(420);
+/// The water in the slider: how finely its surface is drawn, and how it moves at the
+/// lowest effort and at the highest.
+const DROP: f32 = 4.0;
+const SWELL: (f32, f32) = (1.2, 4.2);
+const PACE: (f32, f32) = (1.4, 4.6);
+/// A list longer than this can be searched.
+const SEARCHED: usize = 14;
 /// More lines than this are not drawn: one types a few letters instead.
 const MAX_MODELS: usize = 80;
 /// Bars of sound while the user speaks.
@@ -36,8 +49,16 @@ pub(super) struct Chat {
     question: Entity<TextareaState>,
     wave: VecDeque<f32>,
     scroll: ScrollHandle,
-    /// Who answers is being chosen: the assistant whose models are shown.
+    /// How it answers is being chosen. In the list of models, whose are shown.
     picking: Option<usize>,
+    /// That list, rather than the effort.
+    listing: bool,
+    /// Has the keyboard meanwhile: the arrows move the slider.
+    pick_focus: FocusHandle,
+    /// Where the slider leaves from, and when.
+    slid: Option<(f32, Instant)>,
+    /// The clock of its water.
+    opened_at: Instant,
     search: Entity<InputState>,
     /// Words to find in the conversations.
     find: Entity<InputState>,
@@ -95,6 +116,10 @@ impl Chat {
             wave: VecDeque::from(vec![0.0; WAVE]),
             scroll,
             picking: None,
+            listing: false,
+            pick_focus: cx.focus_handle(),
+            slid: None,
+            opened_at: Instant::now(),
             search,
             find,
             picked_at: Instant::now(),
@@ -233,8 +258,11 @@ impl Control {
         } else if self.list_open || self.chat.erasing.is_some() {
             (self.list_open, self.chat.erasing) = (false, None);
             cx.notify();
-        } else if self.page == Page::Talk {
+        } else if self.page == Page::Talk && history::view(&self.chat.talk).pending.is_some() {
             self.stop_answer(window, cx);
+        } else if !Self::is_wide(window) {
+            // A panel leaves with Escape. The conversation is kept.
+            window.remove_window();
         }
     }
 
@@ -353,14 +381,15 @@ impl Control {
         let view = history::view(&self.chat.talk);
         let ears = self.island.upgrade().and_then(|island| island.read(cx).ears());
         let side = if width < 500.0 { 16. } else { 32. };
-        let new = view.is_empty();
         // What is left above the composer, for the list of models.
-        let room = if new { height / 2. - 70. } else { height - TITLE_H - 150. };
-        let room = ((width - 2. * side).min(COLUMN), room);
+        let room = ((width - 2. * side).min(COLUMN), height - TITLE_H - 150.);
         let composer = self.composer(ears.as_ref(), view.pending.is_some(), view.note, room, cx);
         let column = || div().w_full().max_w(px(COLUMN + 2. * side)).mx_auto().px(px(side));
 
-        if new {
+        // The composer never moves: at the bottom from the first question on.
+        let foot = column().flex_none().pb(px(16.)).child(composer);
+
+        if view.is_empty() {
             let keys = self.island.upgrade().and_then(|island| island.read(cx).shortcuts()[1].1);
             let hint = keys.map(|keys| {
                 div()
@@ -383,15 +412,14 @@ impl Control {
                 .line_height(px(32.))
                 .text_center()
                 .child(t!("talk.start"));
+            let hello = div().flex_1().min_h_0().flex().flex_col().justify_center();
             return div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .justify_center()
-                .pb(px(48.))
-                .child(column().child(start).children(hint))
-                .child(column().mt(px(24.)).child(composer))
+                .child(hello.child(column().child(start).children(hint)))
+                .child(foot)
                 .into_any_element();
         }
 
@@ -434,7 +462,7 @@ impl Control {
                         column().when(at + 1 < count, |s| s.pb(px(28.))).child(part)
                     })),
             )
-            .child(column().flex_none().pb(px(16.)).child(composer))
+            .child(foot)
             .into_any_element()
     }
 
@@ -652,7 +680,7 @@ impl Control {
     ) -> AnyElement {
         let inside = match ears {
             Some(ears) => self.listening(ears, cx).into_any_element(),
-            None => self.typing(waits, room.0 < 460., cx).into_any_element(),
+            None => self.typing(waits, room.0 < 400., cx).into_any_element(),
         };
         let problem = self.chat.problem.clone().or(note.map(String::from)).filter(|_| ears.is_none());
         div()
@@ -725,11 +753,14 @@ impl Control {
             Self::control("model")
                 .min_w_0()
                 .when(self.chat.picking.is_some(), |s| s.bg(rgba(color::SECONDARY)))
+                .children((!asking.speed.is_empty()).then(|| Self::zap(13.)))
                 .children(asking.who.map(|at| logo(ASSISTANTS[at].id, 15.)))
+                .children(asking.who.filter(|at| ASSISTANTS[*at].by_key()).map(|_| {
+                    // Billed per question: not the account of the same maker.
+                    svg().path("icons/key-round.svg").flex_none().size(px(11.)).text_color(ink(DETAIL))
+                }))
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
                 .when(!effort.is_empty(), |s| s.child(div().flex_none().text_color(ink(DETAIL)).child(effort)))
-                .children((!asking.speed.is_empty()).then(|| Self::zap(13.)))
-                .child(svg().path("icons/chevron-down.svg").flex_none().size(px(12.)).text_color(ink(DETAIL)))
                 .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)))
         });
         let web = asking.as_ref().filter(|asking| asking.can_search()).map(|asking| {
@@ -770,9 +801,9 @@ impl Control {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .children(model)
                     .children(web)
                     .child(div().flex_1())
+                    .children(model)
                     .child(div().flex_none().pl(px(4.)).child(main)),
             )
     }
@@ -835,11 +866,29 @@ impl Control {
         let asking = island.read(cx).asking();
         self.chat.problem = None;
         self.chat.picking = asking.who.or_else(|| Self::assistants_there(None).into_iter().next()).or(Some(0));
-        self.chat.search.update(cx, |search, cx| search.set_value("", window, cx));
-        let handle = self.chat.search.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
+        self.chat.slid = None;
+        if asking.efforts().len() > 1 || !asking.speeds().is_empty() {
+            self.chat.listing = false;
+            window.focus(&self.chat.pick_focus.clone(), cx);
+        } else {
+            self.open_list(window, cx);
+        }
         island.update(cx, |island, cx| island.look_for_assistants(cx));
         cx.notify();
+    }
+
+    fn open_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat.listing = true;
+        self.chat.search.update(cx, |search, cx| search.set_value("", window, cx));
+        let handle =
+            if self.searches() { self.chat.search.read(cx).focus_handle(cx) } else { self.chat.pick_focus.clone() };
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// Is the list in sight too long to be read at a glance?
+    fn searches(&self) -> bool {
+        self.chat.picking.is_some_and(|tab| agent::found().get(tab).is_some_and(|f| f.models.len() > SEARCHED))
     }
 
     /// Those that are installed or have a key, and the chosen one in any case.
@@ -879,85 +928,57 @@ impl Control {
             island.apply(Action::Model(model));
             cx.notify();
         });
-        // Its efforts and speeds are beside the list: it stays open when there is a choice.
+        // Then its own effort, when it has a choice.
         let more = self.island.upgrade().is_some_and(|island| {
             let asking = island.read(cx).asking();
             asking.efforts().len() > 1 || !asking.speeds().is_empty()
         });
         self.chat.picking = more.then_some(who);
-        self.focus_question(window, cx);
+        (self.chat.listing, self.chat.slid) = (false, None);
+        if more {
+            window.focus(&self.chat.pick_focus.clone(), cx);
+        } else {
+            self.focus_question(window, cx);
+        }
         cx.notify();
     }
 
     fn picker(&self, tab: usize, room: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
-        let (width, height) = (PICKER.0.min(room.0), PICKER.1.min(room.1).max(200.));
-        let searching = !self.chat.search.read(cx).value().trim().is_empty();
-        let head =
-            || div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().border_b_1().border_color(ink(0.08));
-        let search = head()
-            .child(svg().path("icons/search.svg").flex_none().size(px(14.)).text_color(ink(0.45)))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.chat.search).appearance(false)));
-        let lines = self.model_lines(cx);
-        let ready = agent::found().get(tab).is_some_and(|f| f.state == State::Ready);
-        let says = match ready {
-            _ if searching && lines.is_empty() => t!("picker.nothing").to_string(),
-            true => ASSISTANTS[tab].says(),
-            false => t!("assistant.unavailable", name = ASSISTANTS[tab].name()),
+        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else {
+            return div().into_any_element();
         };
-        let scroll = |id: &'static str| div().id(id).flex_1().min_h_0().overflow_y_scroll().p(px(6.)).flex().flex_col();
-        let list = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(ink(0.08))
-            .child(search)
-            .child(scroll("offered").gap(px(1.)).children(lines))
-            .child(
-                div().flex_none().px(px(12.)).py(px(8.)).border_t_1().border_color(ink(0.08)).child(Self::quiet(says)),
-            );
-        // The efforts are of the model in use, which may not be one of those in sight.
-        let asking = self.island.upgrade().map(|island| island.read(cx).asking());
-        let whose = asking.and_then(|asking| Some((asking.who?, asking.name()))).map(|(who, name)| {
-            let name = short(&name).to_string();
-            let name = div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name);
-            let line = div().min_w_0().flex().items_center().gap(px(7.)).text_size(px(13.));
-            line.font_weight(FontWeight::MEDIUM).child(logo(ASSISTANTS[who].id, 14.)).child(name)
-        });
-        let efforts = div()
-            .w(px(if width < 480. { 124. } else { 176. }))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(ink(0.03))
-            .border_l_1()
-            .border_color(ink(0.08))
-            .child(head().gap(px(7.)).children(whose))
-            .child(scroll("efforts").gap(px(1.)).children(self.effort_lines(cx)).children(self.speed_lines(cx)));
-        let rail = scroll("rail").flex_none().w(px(RAIL)).h_full().gap(px(2.)).children(self.rail(tab, cx));
+        let inside = if self.chat.listing {
+            self.model_list(tab, &asking, LIST_H.min(room.1 + 70.), cx).into_any_element()
+        } else {
+            self.effort_card(&asking, cx).into_any_element()
+        };
         deferred(
             div()
                 .id("picker")
+                .track_focus(&self.chat.pick_focus)
                 .occlude()
                 .absolute()
-                .left_0()
-                .bottom(relative(1.))
-                .mb(px(8.))
-                .w(px(width))
-                .h(px(height))
-                .flex()
+                // Above the name it changes.
+                .right(px(48.))
+                .bottom(px(44.))
+                .w(px(PICKER.min(room.0)))
                 .overflow_hidden()
-                .rounded(px(12.))
+                .rounded(px(18.))
                 .bg(rgb(POPUP))
                 .border_1()
                 .border_color(ink(0.12))
                 .shadow_lg()
-                .child(rail)
-                .child(list)
-                .child(efforts)
+                .child(inside)
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    let step = match event.keystroke.key.as_str() {
+                        _ if this.chat.listing => return,
+                        "left" | "down" => -1,
+                        "right" | "up" => 1,
+                        _ => return,
+                    };
+                    this.step_effort(step, cx);
+                    cx.stop_propagation();
+                }))
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     (this.chat.picking, this.chat.picked_at) = (None, Instant::now());
                     cx.notify();
@@ -966,140 +987,364 @@ impl Control {
         .into_any_element()
     }
 
-    /// The marks of the assistants that are there.
-    fn rail(&self, tab: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let found = agent::found();
-        let ready = |at: usize| found.get(at).is_some_and(|f| f.state == State::Ready);
-        let who = self.island.upgrade().and_then(|island| island.read(cx).asking().who);
-        let button = |at: usize| {
-            let here = tab == at;
+    /// The effort and its slider, under the name of the model, which opens the list.
+    fn effort_card(&self, asking: &Asking, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let efforts = asking.efforts();
+        let name = short(&asking.name()).to_string();
+        let model = div()
+            .id("which-model")
+            .max_w(px(180.))
+            .h(px(22.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .rounded(px(7.))
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(ink(0.62))
+            .hover(|s| s.bg(ink(0.08)).text_color(ink(0.9)))
+            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+            .child(svg().path("icons/chevron-right.svg").flex_none().size(px(13.)).text_color(ink(DETAIL)))
+            .on_click(cx.listener(|this, _, window, cx| this.open_list(window, cx)));
+        let title = div()
+            .text_size(px(14.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(color::ACCENT))
+            .child(asking.effort_name());
+        div()
+            .relative()
+            .w_full()
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .children(self.speed_button(asking, cx))
+            .when(!asking.effort.is_empty(), |s| s.child(title))
+            .child(model)
+            .when(efforts.len() > 1, |s| s.child(self.slider(asking, &efforts, cx).mt(px(10.))))
+    }
+
+    /// Faster costs more: it is said before the click, not after.
+    fn speed_button(&self, asking: &Asking, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (who, speeds) = (asking.who?, asking.speeds());
+        let next = match speeds.iter().position(|speed| *speed == asking.speed) {
+            Some(at) => speeds.get(at + 1).copied().unwrap_or_default(),
+            None => speeds.first().copied()?,
+        };
+        let says = match next {
+            "" => t!("speed.back").to_string(),
+            next => format!("{}. {}", agent::speed_name(next), ASSISTANTS[who].speed_says()),
+        };
+        let on = !asking.speed.is_empty();
+        let tint = if on { rgb(color::ACCENT) } else { ink(0.45) };
+        // Two speeds above the usual one have the same mark: the rarer one has its name.
+        let name = (asking.speed == "ultrafast").then(|| agent::speed_name("ultrafast"));
+        Some(
             div()
-                .id(("who", at))
-                .size(px(36.))
-                .flex_none()
+                .id("speed")
+                .absolute()
+                .left(px(9.))
+                .top(px(9.))
+                .h(px(28.))
+                .min_w(px(28.))
+                .px(px(6.))
                 .flex()
                 .items_center()
                 .justify_center()
+                .gap(px(4.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .when(!ready(at), |s| s.opacity(0.4))
-                .when(here, |s| s.bg(ink(0.12)))
-                .when(!here, |s| s.hover(|s| s.bg(ink(0.07))))
-                .relative()
-                .child(logo(ASSISTANTS[at].id, 19.))
-                // The same maker may answer with an account or with a key.
-                .children(ASSISTANTS[at].by_key().then(|| {
-                    let key = svg().path("icons/key-round.svg").size(px(9.)).text_color(ink(0.9));
-                    let badge = div().absolute().right(px(3.)).bottom(px(3.)).size(px(13.)).rounded_full();
-                    badge.bg(rgb(0x3a3a40)).flex().items_center().justify_center().child(key)
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.chat.picking = Some(at);
-                    this.chat.search.update(cx, |search, cx| search.set_value("", window, cx));
+                .text_size(px(11.))
+                .text_color(rgb(color::ACCENT))
+                .hover(|s| s.bg(ink(0.08)))
+                .child(svg().path(ICON_FAST).flex_none().size(px(15.)).text_color(tint))
+                .children(name)
+                .tooltip(move |window, cx| Tooltip::new(says.clone()).build(window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.island.update(cx, |island, cx| {
+                        island.apply(Action::Speed(next));
+                        cx.notify();
+                    });
                     cx.notify();
-                }))
-                .into_any_element()
-        };
-        Self::assistants_there(who).into_iter().map(button).collect()
+                })),
+        )
     }
 
-    fn model_lines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else { return vec![] };
+    /// Where the button of the slider is, counted in efforts.
+    fn slid_to(&self, at: usize) -> f32 {
+        let Some((from, since)) = self.chat.slid else { return at as f32 };
+        let time = (since.elapsed().as_secs_f32() / GLIDE.as_secs_f32()).min(1.0);
+        // A swell: it goes a little past its place, then settles back.
+        let gone = (-6.5 * time).exp() * (time * 9.0).cos();
+        at as f32 + (from - at as f32) * if time >= 1.0 { 0.0 } else { gone }
+    }
+
+    /// The effort is in sight, and its water moves.
+    pub(super) fn is_sliding(&self, cx: &App) -> bool {
+        let card = self.chat.picking.is_some() && !self.chat.listing;
+        card && (!cx.reduce_motion() || self.chat.slid.is_some_and(|(_, since)| since.elapsed() < GLIDE))
+    }
+
+    fn set_effort(&mut self, effort: &'static str, cx: &mut Context<Self>) {
+        let Some(island) = self.island.upgrade() else { return };
+        let asking = island.read(cx).asking();
+        let Some(at) = asking.efforts().iter().position(|e| e.id == asking.effort) else { return };
+        if asking.effort == effort {
+            return;
+        }
+        self.chat.slid = (!cx.reduce_motion()).then(|| (self.slid_to(at), Instant::now()));
+        island.update(cx, |island, cx| {
+            island.apply(Action::Effort(effort));
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn step_effort(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else { return };
+        let efforts = asking.efforts();
+        let Some(at) = efforts.iter().position(|e| e.id == asking.effort) else { return };
+        if let Some(next) = at.checked_add_signed(step).and_then(|at| efforts.get(at)) {
+            self.set_effort(next.id, cx);
+        }
+    }
+
+    fn slider(&self, asking: &Asking, efforts: &[&'static agent::Effort], cx: &mut Context<Self>) -> Div {
+        /// Dust in the light, as it thinks: where, and how bright.
+        const DUST: [(f32, f32, f32); 9] = [
+            (0.07, 0.30, 0.5),
+            (0.16, 0.68, 0.3),
+            (0.27, 0.22, 0.4),
+            (0.36, 0.55, 0.6),
+            (0.48, 0.78, 0.35),
+            (0.57, 0.32, 0.5),
+            (0.69, 0.60, 0.4),
+            (0.80, 0.20, 0.6),
+            (0.91, 0.72, 0.3),
+        ];
+        let at = efforts.iter().position(|e| e.id == asking.effort).unwrap_or_default();
+        let now = self.slid_to(at);
+        let spot = |at: f32| KNOB / 2. + at * (TRACK - KNOB) / (efforts.len() - 1) as f32;
+        let dot = |x: f32, y: f32, size: f32, tint: Rgba| {
+            div().absolute().left(px(x - size / 2.)).top(px(y - size / 2.)).size(px(size)).rounded_full().bg(tint)
+        };
+        let ahead = (0..efforts.len()).filter(|at| *at as f32 > now + 0.5);
+        let ahead = ahead.map(|at| dot(spot(at as f32), TRACK_H / 2., 4., ink(0.35)));
+        let reached = spot(now);
+        // The more it thinks, the higher and faster the water.
+        let energy = now / (efforts.len() - 1) as f32;
+        let calm = cx.reduce_motion();
+        let time = if calm { 0.0 } else { self.chat.opened_at.elapsed().as_secs_f32() };
+        let (swell, pace) = (SWELL.0 + (SWELL.1 - SWELL.0) * energy, PACE.0 + (PACE.1 - PACE.0) * energy);
+        let filled = reached + KNOB / 2.;
+        let surface = move |x: f32, shift: f32| {
+            let waves = (x * 0.085 - time * pace + shift).sin() + 0.5 * (x * 0.19 + time * pace * 0.7 + shift).sin();
+            TRACK_H * 0.52 + swell * waves
+        };
+        // Two waves, one behind the other, cut to the round ends of the groove.
+        let water = canvas(
+            |_, _, _| {},
+            move |bounds, _, window, _| {
+                let radius = TRACK_H / 2.;
+                let ends = |x: f32| {
+                    let off = (radius - x).max(x - (filled - radius)).max(0.);
+                    let half = (radius * radius - off * off).max(0.).sqrt();
+                    (radius - half, radius + half)
+                };
+                let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
+                let mut wave = |shift: f32, lift: f32, tint: Rgba| {
+                    let mut path = PathBuilder::fill();
+                    let steps = (filled / DROP).ceil() as usize;
+                    let xs = (0..=steps).map(|step| (step as f32 * DROP).min(filled));
+                    for (step, x) in xs.clone().enumerate() {
+                        let (top, bottom) = ends(x);
+                        let y = (surface(x, shift) - lift).clamp(top, bottom);
+                        if step == 0 { path.move_to(at(x, y)) } else { path.line_to(at(x, y)) }
+                    }
+                    for x in xs.rev() {
+                        path.line_to(at(x, ends(x).1));
+                    }
+                    path.close();
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, tint);
+                    }
+                };
+                wave(2.1, 2.0, rgb(0x2aa9e4));
+                wave(0.0, 0.0, rgb(0x1188c4));
+            },
+        )
+        .absolute()
+        .inset_0();
+        // Dust rises with the water, drifting along.
+        let dust = DUST.iter().map(|(x, y, light)| {
+            let x = (x * TRACK + time * pace * 6.0) % TRACK;
+            let y = y * TRACK_H + (time * pace * 0.9 + x * 0.05).sin() * swell * 0.6;
+            (x, y, *light)
+        });
+        let dust = dust.filter(|(x, _, _)| *x < reached - KNOB / 2. - 2.);
+        let dust = dust.map(|(x, y, light)| dot(x, y, 2., ink(light * (0.6 + 0.4 * energy))));
+        let water = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .h_full()
+            .w(px(filled))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(rgb(0x4cc0f2))
+            .child(water)
+            .children(dust);
+        let groove = div()
+            .absolute()
+            .left_0()
+            .top(px((KNOB - TRACK_H) / 2.))
+            .w_full()
+            .h(px(TRACK_H))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(ink(0.09))
+            .child(water)
+            .children(ahead);
+        let knob = dot(reached, KNOB / 2., KNOB, rgb(0xffffff)).shadow_md();
+        // Each effort has its part of the groove: a click goes there, and so does a drag.
+        let parts = efforts.iter().enumerate().map(|(at, effort)| {
+            let effort = effort.id;
+            let half = (spot(1.) - spot(0.)) / 2.;
+            let left = if at == 0 { 0. } else { spot(at as f32) - half };
+            let right = if at + 1 == efforts.len() { TRACK } else { spot(at as f32) + half };
+            div()
+                .id(effort)
+                .absolute()
+                .top_0()
+                .left(px(left))
+                .w(px(right - left))
+                .h_full()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| this.set_effort(effort, cx)))
+                .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                    if event.dragging() {
+                        this.set_effort(effort, cx);
+                    }
+                }))
+        });
+        div().relative().w(px(TRACK)).h(px(KNOB)).child(groove).child(knob).children(parts)
+    }
+
+    fn model_list(&self, tab: usize, asking: &Asking, height: f32, cx: &mut Context<Self>) -> Div {
+        let searches = self.searches();
+        let searching = searches && !self.chat.search.read(cx).value().trim().is_empty();
+        let lines = self.model_lines(asking, cx);
+        let ready = agent::found().get(tab).is_some_and(|f| f.state == State::Ready);
+        let says = match ready {
+            _ if searching && lines.is_empty() => t!("picker.nothing").to_string(),
+            true => ASSISTANTS[tab].says(),
+            false => t!("assistant.unavailable", name = ASSISTANTS[tab].name()),
+        };
+        let there = Self::assistants_there(asking.who);
+        let marks = (there.len() > 1).then(|| {
+            let marks = there.into_iter().map(|at| self.mark_of(at, tab == at, cx));
+            // Last: the list grows upwards, and they stay under the mouse.
+            let row = div().flex_none().px(px(8.)).py(px(6.)).flex().flex_wrap().gap(px(2.)).children(marks);
+            row.border_t_1().border_color(ink(0.08))
+        });
+        let search = searches.then(|| {
+            div()
+                .h(px(34.))
+                .flex_none()
+                .mx(px(8.))
+                .mb(px(4.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .rounded(px(9.))
+                .bg(ink(0.05))
+                .child(svg().path("icons/search.svg").flex_none().size(px(13.)).text_color(ink(0.45)))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.chat.search).appearance(false)))
+        });
+        let says = Self::quiet(says).text_size(px(11.5)).line_height(px(16.));
+        div()
+            .max_h(px(height))
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(Self::quiet(t!("picker.title")).flex_none().px(px(14.)).pt(px(11.)).pb(px(8.)))
+            .children(search)
+            .child(
+                div()
+                    .id("offered")
+                    .flex_initial()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(6.))
+                    .flex()
+                    .flex_col()
+                    .children(lines),
+            )
+            .child(div().flex_none().px(px(14.)).pt(px(7.)).pb(px(9.)).child(says))
+            .children(marks)
+    }
+
+    fn mark_of(&self, at: usize, here: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let ready = agent::found().get(at).is_some_and(|f| f.state == State::Ready);
+        div()
+            .id(("who", at))
+            .size(px(30.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .when(!ready, |s| s.opacity(0.4))
+            .when(here, |s| s.bg(ink(0.12)))
+            .when(!here, |s| s.hover(|s| s.bg(ink(0.07))))
+            .relative()
+            .child(logo(ASSISTANTS[at].id, 17.))
+            // The same maker may answer with an account or with a key.
+            .children(ASSISTANTS[at].by_key().then(|| {
+                let key = svg().path("icons/key-round.svg").size(px(8.)).text_color(ink(0.9));
+                let badge = div().absolute().right(px(1.)).bottom(px(1.)).size(px(12.)).rounded_full();
+                badge.bg(rgb(0x3a3a40)).flex().items_center().justify_center().child(key)
+            }))
+            .tooltip(move |window, cx| Tooltip::new(ASSISTANTS[at].name()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.chat.picking = Some(at);
+                this.open_list(window, cx);
+            }))
+    }
+
+    fn model_lines(&self, asking: &Asking, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let line = |(at, (who, model)): (usize, (usize, Model))| {
             let here = model.id == asking.model && asking.who == Some(who);
             let group = agent::group_name(&model.group);
             let name = short(&model.name).to_string();
-            Self::picker_line(("offered", at))
-                .child(logo(ASSISTANTS[who].id, 15.))
+            div()
+                .id(("offered", at))
+                .h(px(30.))
+                .flex_none()
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .rounded(px(8.))
+                .text_size(px(13.))
+                .cursor_pointer()
+                .hover(|s| s.bg(ink(0.09)))
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
-                .children(here.then(Self::check))
                 .child(div().flex_1())
                 .when(!group.is_empty(), |s| {
                     s.child(div().flex_none().text_size(px(11.5)).text_color(ink(0.4)).child(group))
                 })
+                .children(here.then(|| svg().path("icons/check.svg").flex_none().size(px(14.)).text_color(ink(0.8))))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick_model(who, model.id.clone(), window, cx)))
                 .into_any_element()
         };
         self.offered(cx).into_iter().take(MAX_MODELS).enumerate().map(line).collect()
     }
 
-    fn effort_lines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else { return vec![] };
-        let efforts = asking.efforts();
-        if efforts.is_empty() {
-            return vec![Self::quiet(t!("picker.no_effort")).px(px(8.)).py(px(6.)).into_any_element()];
-        }
-        let line = |one: &'static agent::Effort| {
-            Self::picker_line(one.id)
-                .child(div().flex_1().min_w_0().child(one.name()))
-                .children((one.id == asking.effort).then(Self::check))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let _ = this.island.update(cx, |island, cx| {
-                        island.apply(Action::Effort(one.id));
-                        cx.notify();
-                    });
-                    this.chat.picking = None;
-                    this.focus_question(window, cx);
-                    cx.notify();
-                }))
-                .into_any_element()
-        };
-        let title = Self::quiet(t!("window.effort")).flex_none().px(px(8.)).pt(px(2.)).pb(px(2.));
-        std::iter::once(title.into_any_element()).chain(efforts.into_iter().map(line)).collect()
-    }
-
-    /// Faster, and what it costs: before the click, not after.
-    fn speed_lines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else { return vec![] };
-        let (Some(who), speeds) = (asking.who, asking.speeds()) else { return vec![] };
-        if speeds.is_empty() {
-            return vec![];
-        }
-        let line = |speed: &'static str| {
-            let fast = !speed.is_empty();
-            Self::picker_line(ElementId::Name(format!("speed-{speed}").into()))
-                .children(fast.then(|| Self::zap(13.)))
-                .child(div().flex_1().min_w_0().child(agent::speed_name(speed)))
-                .children((speed == asking.speed).then(Self::check))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let _ = this.island.update(cx, |island, cx| {
-                        island.apply(Action::Speed(speed));
-                        cx.notify();
-                    });
-                    cx.notify();
-                }))
-                .into_any_element()
-        };
-        let title = Self::quiet(t!("speed.title")).px(px(8.)).pb(px(2.));
-        let title = div().flex_none().mt(px(6.)).pt(px(8.)).border_t_1().border_color(ink(0.08)).child(title);
-        let price = Self::quiet(ASSISTANTS[who].speed_says()).flex_none().px(px(8.)).pt(px(4.)).text_size(px(11.5));
-        let price = price.line_height(px(16.));
-        let lines = std::iter::once("").chain(speeds).map(line);
-        std::iter::once(title.into_any_element()).chain(lines).chain([price.into_any_element()]).collect()
-    }
-
-    /// Speed is paid for: its mark has the colour of a warning.
     fn zap(size: f32) -> Svg {
-        svg().path(ICON_FAST).flex_none().size(px(size)).text_color(rgb(color::WARNING))
-    }
-
-    fn check() -> Svg {
-        svg().path("icons/check.svg").flex_none().size(px(14.)).text_color(ink(1.))
-    }
-
-    fn picker_line(id: impl Into<ElementId>) -> Stateful<Div> {
-        div()
-            .id(id)
-            .h(px(32.))
-            .flex_none()
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(px(6.))
-            .text_size(px(13.))
-            .cursor_pointer()
-            .hover(|s| s.bg(ink(0.09)))
+        svg().path(ICON_FAST).flex_none().size(px(size)).text_color(rgb(color::ACCENT))
     }
 }
 
@@ -1194,6 +1439,17 @@ pub fn demo_talks(demo: &str) -> Option<String> {
         let id = format!("demo-{at}");
         keep(&id, &exchange(question, "…", "Claude Opus 5.5", &[], false));
         history::pretend(&id, days_ago);
+    }
+    if demo.starts_with("talk-drawing") {
+        let drawing = r##"Voici l'essentiel :
+
+```svg
+<svg viewBox="0 0 680 250"><defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="#9b98a8"/></marker></defs><rect x="20" y="20" width="280" height="70" rx="10" fill="#3a3845" stroke="#5d5a6b"/><text x="160" y="50" text-anchor="middle" font-size="15" font-weight="600" fill="#e9e9ef">Application</text><text x="160" y="72" text-anchor="middle" font-size="12" fill="#a6a6b0">Cas d'usage</text><rect x="20" y="160" width="280" height="70" rx="10" fill="#17435a" stroke="#2ba5e3"/><text x="160" y="190" text-anchor="middle" font-size="15" font-weight="600" fill="#e9e9ef">Domaine</text><text x="160" y="212" text-anchor="middle" font-size="12" fill="#a6a6b0">Règles métier</text><line x1="160" y1="90" x2="160" y2="157" stroke="#9b98a8" stroke-width="1.5" marker-end="url(#a)"/><rect x="420" y="160" width="240" height="70" rx="10" fill="#3a3845" stroke="#5d5a6b"/><text x="540" y="201" text-anchor="middle" font-size="15" font-weight="600" fill="#e9e9ef">Infrastructure</text><line x1="420" y1="195" x2="304" y2="195" stroke="#9b98a8" stroke-width="1.5" marker-end="url(#a)"/></svg>
+```
+
+Le domaine ne dépend de personne."##;
+        keep("demo-drawing", &exchange("Fais-moi un schéma du DDD", drawing, "Claude Opus 5.5", &[], false));
+        return Some("demo-drawing".into());
     }
     git.iter().take(if demo == "talk-voice" { 2 } else { 3 }).for_each(|exchange| keep("demo-git", exchange));
     match demo {

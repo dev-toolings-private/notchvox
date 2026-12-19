@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::i18n;
 use crate::keys;
 use crate::t;
-use crate::tools::{Request, Tool};
+use crate::tools::{Request, Tool, openai_name, openai_says};
 
 pub struct Assistant {
     /// Name in `config.toml`.
@@ -41,7 +41,7 @@ pub const ASSISTANTS: [Assistant; 8] = [
     Assistant { id: "opencode", name: "OpenCode", kind: Kind::Tool(Tool::OpenCode), prefers: "", web: true },
     Assistant { id: "mistral", name: "Mistral", kind: Kind::Cloud(0), prefers: "", web: true },
     Assistant { id: "groq", name: "Groq", kind: Kind::Cloud(1), prefers: "", web: true },
-    Assistant { id: "openai", name: "OpenAI", kind: Kind::Cloud(2), prefers: "", web: true },
+    Assistant { id: "openai", name: "OpenAI", kind: Kind::Cloud(2), prefers: "gpt-6.2-sol", web: true },
     Assistant { id: "serveur", name: "", kind: Kind::Server, prefers: "", web: false },
 ];
 
@@ -200,10 +200,16 @@ impl Assistant {
                 let provider = &PROVIDERS[at];
                 let efforts: Vec<String> = provider.efforts.iter().map(|e| e.to_string()).collect();
                 let model = |(id, name, says): &(&str, &str, &str)| Model::new(id, name, i18n::text(says), &efforts);
-                Found {
-                    state: ready(keys::get(provider.id, provider.variable).is_some()),
-                    models: provider.questions.iter().map(model).collect(),
-                }
+                let key = keys::get(provider.id, provider.variable);
+                // Silent or refusing, it leaves the list we know: the question will tell why.
+                let offered = key.as_ref().and_then(|key| Cloud::new(provider, key).models().ok()).unwrap_or_default();
+                let models = if offered.is_empty() {
+                    provider.questions.iter().map(model).collect()
+                } else {
+                    let model = |id: &String| Model::new(id, &openai_name(id), openai_says(id), &efforts);
+                    offered.iter().map(model).collect()
+                };
+                Found { state: ready(key.is_some()), models }
             }
             Kind::Server => Found {
                 state: ready(cloud::server_thinks(&config.server_url)),
@@ -371,10 +377,6 @@ impl Conversation {
 
     pub fn note(&self) -> Option<&'static str> {
         self.note
-    }
-
-    pub fn clear(&mut self) {
-        *self = Self::default();
     }
 
     /// Blocking: run it off the UI thread.

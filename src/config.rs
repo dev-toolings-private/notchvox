@@ -28,6 +28,9 @@ pub struct Config {
     /// Seconds the microphone stays open after a recording: the next one starts at
     /// once. The same price as above, for that time.
     pub mic_stays_seconds: u64,
+    /// Where the bar lives: `top` or `bottom`, welded to that edge of the screen;
+    /// `floating`, anywhere; `hidden`, only there while it is used.
+    pub bar: String,
     /// Mouse button that dictates, of `mouse::BUTTONS`. Empty: none.
     pub mouse_button: String,
     /// Silence that ends a dictation started by a click. Longer lets the user
@@ -75,6 +78,7 @@ impl Default for Config {
             microphone: String::new(),
             keep_mic_open: false,
             mic_stays_seconds: 0,
+            bar: "top".into(),
             mouse_button: String::new(),
             end_after_silence_ms: 1500,
             send: "click".into(),

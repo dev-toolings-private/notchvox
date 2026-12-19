@@ -5,14 +5,13 @@
 //! drawing that asks for anything outside itself, a file of this PC included, is shown
 //! as code instead.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::island::{CODE_FONT, color};
-use crate::{journal, t};
+use crate::{t, viewer};
 
 #[derive(Debug, PartialEq)]
 enum Block {
@@ -220,14 +219,14 @@ fn drawn(id: String, drawing: Drawing, room: f32) -> impl IntoElement {
     let inner = room - 34.;
     let width = w.min(inner);
     let image = Arc::new(Image::from_bytes(ImageFormat::Svg, drawing.svg.clone().into_bytes()));
+    let shown = image.clone();
     let picture = img(image).w(px(width)).h(px(width * h / w)).with_fallback(|| {
         let says = div().text_size(px(12.)).text_color(rgb(color::MUTED_FG)).child(t!("drawing.unreadable"));
         says.into_any_element()
     });
-    let larger = corner(format!("{id}-larger"), "icons/maximize-2.svg", move |cx| match page(&drawing.svg) {
-        Ok(file) => cx.open_with_system(&file),
-        Err(err) => journal::note(t!("drawing.not_opened", error = err)),
-    });
+    let size = drawing.size;
+    let larger =
+        corner(format!("{id}-larger"), "icons/maximize-2.svg", move |cx| viewer::open(shown.clone(), size, cx));
     surface()
         .group("block")
         .relative()
@@ -236,20 +235,6 @@ fn drawn(id: String, drawing: Drawing, room: f32) -> impl IntoElement {
         .justify_center()
         .when(inner > 0., |s| s.child(picture))
         .child(larger)
-}
-
-/// The drawing on a page of its own, as dark as ours, for the browser.
-fn page(svg: &str) -> std::io::Result<PathBuf> {
-    let file = std::env::temp_dir().join("murmure-schema.html");
-    let style = "html{background:#1c1b22}body{margin:0;min-height:100vh;display:grid;place-items:center}svg{width:min(92vw,1400px);height:auto;max-height:94vh}";
-    // Nothing runs in it and nothing is fetched, whatever the drawing says.
-    let policy =
-        r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">"#;
-    std::fs::write(
-        &file,
-        format!("<!doctype html><meta charset=\"utf-8\">{policy}<title>Murmure</title><style>{style}</style>{svg}"),
-    )?;
-    Ok(file)
 }
 
 #[cfg(test)]

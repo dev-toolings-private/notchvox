@@ -33,6 +33,7 @@ pub struct Provider {
     /// Extra chat settings, as JSON: these models must not think before a rewrite.
     options: &'static str,
     /// Models for the questions: id, name, what to expect (a key of `locales/`).
+    /// For OpenAI, only until it says what the key opens: see `Cloud::models`.
     pub questions: &'static [(&'static str, &'static str, &'static str)],
     /// Of `agent::EFFORTS`, for all these models.
     pub efforts: &'static [&'static str],
@@ -100,12 +101,15 @@ pub const PROVIDERS: [Provider; 3] = [
             ("gpt-6.3-astra", "GPT-6.3 Astra", "model.dearest"),
             ("gpt-6-luna", "GPT-6 Luna", "model.cheapest"),
         ],
-        efforts: &["low", "medium", "high", "xhigh"],
+        // Through `/responses`, the one route that takes `max`.
+        efforts: &["low", "medium", "high", "xhigh", "max"],
     },
 ];
 
 const CONNECT: Duration = Duration::from_secs(3);
 const ANSWER: Duration = Duration::from_secs(25);
+/// For a list of models: there is another one to show.
+const LIST: Duration = Duration::from_secs(4);
 /// A question may take several searches.
 const THINK: Duration = Duration::from_secs(180);
 const BOUNDARY: &str = "murmure-5b0c9d27e1f84a36";
@@ -143,6 +147,20 @@ impl Cloud {
             .call()
             .with_context(|| t!("cloud.unreachable", name = self.provider.name))?;
         self.read(response).map(|_| ())
+    }
+
+    /// The models this key opens for the questions, the newest first. Only OpenAI's
+    /// names say enough to tell them from the rest.
+    pub fn models(&self) -> anyhow::Result<Vec<String>> {
+        if self.provider.id != "openai" {
+            return Ok(vec![]);
+        }
+        let response = waiting(LIST)
+            .get(format!("{}/models", self.base))
+            .header("authorization", format!("Bearer {}", self.key))
+            .call()
+            .with_context(|| t!("cloud.unreachable", name = self.provider.name))?;
+        Ok(openai_models(&self.read(response)?))
     }
 
     /// Tries the key, then lets Windows keep it.
@@ -260,6 +278,26 @@ impl Cloud {
     fn read(&self, response: ureq::http::Response<ureq::Body>) -> anyhow::Result<Value> {
         read(self.provider.name, response)
     }
+}
+
+/// OpenAI lists everything it sells, about a hundred names: sound, images, dated copies,
+/// versions for one trade. Those that answer questions are « gpt-6.2-sol »: a version,
+/// then at most one word. Before 5.6 they had other names and other efforts.
+fn openai_models(list: &Value) -> Vec<String> {
+    const SIZES: [&str; 4] = ["astra", "terra", "sol", "luna"];
+    let rank = |id: &str| {
+        let mut words = id.strip_prefix("gpt-")?.split('-');
+        let (major, minor) = words.next().map(|v| v.split_once('.').unwrap_or((v, "0")))?;
+        let version: (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
+        let size = words.next().unwrap_or_default();
+        let plain = size.chars().all(|c| c.is_ascii_alphabetic()) && words.next().is_none();
+        let place = SIZES.iter().position(|s| *s == size).unwrap_or(SIZES.len());
+        (plain && version >= (5, 6)).then_some((std::cmp::Reverse(version), place))
+    };
+    let ids = list["data"].as_array().into_iter().flatten().filter_map(|model| model["id"].as_str());
+    let mut models: Vec<_> = ids.filter_map(|id| Some((rank(id)?, id.to_string()))).collect();
+    models.sort();
+    models.into_iter().map(|(_, id)| id).collect()
 }
 
 /// Is our server there, with a model to answer?
@@ -508,6 +546,16 @@ pub mod tests {
         assert!(messages[0].contains("refuse ta clé") && !messages[0].contains("secret-key"));
         assert!(messages[1].contains("quota"));
         assert!(messages[2].contains("500 boom"));
+    }
+
+    #[test]
+    fn a_key_lists_the_models_that_answer_questions() {
+        let (cloud, _seen) = provider(vec![(
+            200,
+            r#"{"data":[{"id":"gpt-live-1.2"},{"id":"gpt-6-luna"},{"id":"gpt-6.2-sol"},{"id":"gpt-6.3-astra-healthcare"},{"id":"gpt-6.3-astra"},{"id":"gpt-5.5"},{"id":"gpt-image-2"},{"id":"gpt-5.6-sol"},{"id":"gpt-6.2-astra"},{"id":"gpt-6.2-sol-2026-11-02"},{"id":"whisper-1"},{"id":"gpt-10"}]}"#,
+        )]);
+        let models = cloud.models().unwrap();
+        assert_eq!(models, ["gpt-10", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-5.6-sol"]);
     }
 
     #[test]

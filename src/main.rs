@@ -24,6 +24,7 @@ mod polish;
 mod speech;
 mod tools;
 mod tray;
+mod viewer;
 mod voice;
 mod win;
 mod window;

@@ -13,8 +13,12 @@ use crate::config;
 pub struct Places {
     /// Bottom centre of the bar, in physical pixels.
     pub bar: Option<(i32, i32)>,
-    /// Left, top, width and height of the window, in logical pixels.
-    pub window: Option<[f32; 4]>,
+    /// A point of the screen the island is on, and its middle.
+    pub island: Option<(i32, i32)>,
+    /// Left, top, width and height of the conversation, in logical pixels.
+    pub panel: Option<[f32; 4]>,
+    /// It no longer stays above the other windows.
+    pub unpinned: bool,
     /// The side of the window was closed.
     pub side_closed: bool,
 }

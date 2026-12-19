@@ -49,9 +49,7 @@ ask = "Poser une question"
 settings = "Réglages"
 starting = "Le micro démarre…"
 transcribing = "Transcription"
-question_hint = "Pose une question…"
 listening = "Demande…"
-to_cancel = "pour annuler"
 later = "Plus tard"
 answering = "Ta réponse arrive"
 
@@ -95,6 +93,7 @@ copy = "Copier le diagnostic"
 copied = "Copié"
 
 [drawing]
+title = "Schéma"
 unreadable = "Ce schéma est mal formé. Redemande-le."
 not_opened = "schéma non ouvert : {error}"
 
@@ -225,9 +224,21 @@ no_app = "aucune app au premier plan"
 refused = "Windows a refusé la saisie"
 
 [picker]
+title = "Sélectionner un modèle"
 search = "Chercher un modèle"
 nothing = "Aucun modèle de ce nom."
-no_effort = "Pas de réglage pour ce modèle."
+
+[place]
+group = "Barre"
+title = "Où vit la barre"
+top = "Île en haut"
+top_says = "Une languette au bord de l'écran, qui s'ouvre quand tu passes dessus. Glisse-la le long du bord."
+bottom = "Île en bas"
+bottom_says = "La même, posée sur la barre des tâches."
+floating = "Flottante"
+floating_says = "Une petite bulle de verre, où tu veux sur l'écran."
+hidden = "Cachée"
+hidden_says = "Rien à l'écran. Elle sort en haut quand tu dictes ou poses une question avec le clavier ou la souris."
 
 [privacy]
 app = "Donner le nom de l'app active"
@@ -288,7 +299,7 @@ nothing = "Je n'ai rien entendu."
 
 [speed]
 refused = "Réponse à la vitesse normale : le mode rapide demande des crédits, à activer sur ton compte Claude."
-title = "Vitesse"
+back = "Revenir à la vitesse normale"
 normal = "Normale"
 fast = "Rapide"
 ultrafast = "Ultra-rapide"
@@ -323,7 +334,6 @@ elsewhere = "Depuis une autre app, appuie sur"
 and_speak = "et parle."
 hint = "Écris ta question, ou parle"
 on_silence = "La question part quand tu te tais"
-copy = "Copier"
 paste_in = "Coller dans {name}"
 erase_sure = "Effacer ?"
 keep = "Garder les conversations"

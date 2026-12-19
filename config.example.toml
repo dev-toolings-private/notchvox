@@ -23,6 +23,10 @@ keep_mic_open = false
 # Seconds it stays open after a recording, so that the next one starts at once.
 mic_stays_seconds = 0
 
+# Where the bar lives: "top" or "bottom" (an island welded to that edge of the screen),
+# "floating" (anywhere), or "hidden" (only there while it is used).
+bar = "top"
+
 # Mouse button that dictates: back, forward, middle, or empty for none. Other apps no
 # longer receive it.
 mouse_button = ""

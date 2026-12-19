@@ -24,7 +24,7 @@ use crate::island::{Action, Aside, Choice, Island, Settings, color};
 use crate::journal::{self, Dictation, seconds};
 use crate::t;
 use crate::win::{self, Hwnd};
-use crate::{history, places};
+use crate::{history, places, viewer};
 
 // Next to this file, not in a folder of its own.
 #[path = "chat.rs"]
@@ -32,7 +32,9 @@ mod chat;
 use chat::Chat;
 pub use chat::demo_talks;
 
-const SIZE: (f32, f32) = (1200.0, 768.0);
+/// A panel one carries around, not a place to go to. It can still be made as large as
+/// the screen.
+const SIZE: (f32, f32) = (500.0, 620.0);
 /// Narrow enough to sit beside another app.
 const MIN_SIZE: (f32, f32) = (380.0, 420.0);
 const SIDE_W: f32 = 248.0;
@@ -44,11 +46,6 @@ const TITLE_H: f32 = 40.0;
 /// More choices than this do not fit side by side: they unfold from a button.
 const FEW: usize = 6;
 
-/// The smoked glass of the bar's panel, over the desktop that Windows blurs. One piece
-/// from edge to edge, lighter at the top. Less see-through than the bar: it is there to
-/// be read.
-const GLASS_TOP: u32 = 0x2a2831e8;
-const GLASS: u32 = 0x18171ef0;
 /// The side is the same glass, in the shade.
 const SHADE: u32 = 0x00000033;
 /// Over the page, nothing may show through.
@@ -82,7 +79,7 @@ pub fn open(
     cx: &mut App,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Control>)>> {
     let options = WindowOptions {
-        window_bounds: Some(bounds(cx)),
+        window_bounds: Some(bounds(&island, cx)),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         titlebar: Some(TitlebarOptions {
             title: Some("Murmure".into()),
@@ -90,12 +87,7 @@ pub fn open(
             appears_transparent: true,
             ..Default::default()
         }),
-        window_background: if win::has_system_backdrop() {
-            // See-through, and the kind of blur is chosen once it is open: `Hwnd::acrylic`.
-            WindowBackgroundAppearance::MicaBackdrop
-        } else {
-            WindowBackgroundAppearance::Blurred
-        },
+        window_background: win::background(),
         // A demo is looked at by a script: it must not take the keyboard from someone typing.
         focus: std::env::var_os("MURMURE_DEMO").is_none(),
         app_id: Some("murmure".into()),
@@ -104,11 +96,9 @@ pub fn open(
     gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Control::new(island, page, talk, window, cx)))
 }
 
-/// Where it was left, unless its screen is gone. Else in the middle.
-fn bounds(cx: &App) -> WindowBounds {
-    let narrow = std::env::var("MURMURE_DEMO").is_ok_and(|demo| demo.ends_with("-narrow"));
-    let wanted = if narrow { (430.0, 840.0) } else { SIZE };
-    if let Some([x, y, w, h]) = places::read().window {
+/// Where it was left, unless its screen is gone. Else beside the bar.
+fn bounds(island: &WeakEntity<Island>, cx: &App) -> WindowBounds {
+    if let Some([x, y, w, h]) = places::read().panel {
         let bounds = Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) };
         // Enough of its top to take hold of it.
         let handle = bounds.origin + point(bounds.size.width / 2., px(TITLE_H / 2.));
@@ -116,9 +106,16 @@ fn bounds(cx: &App) -> WindowBounds {
             return WindowBounds::Windowed(bounds);
         }
     }
-    let room = cx.primary_display().map_or(size(px(SIZE.0), px(SIZE.1)), |display| display.visible_bounds().size);
-    let fits = size(px(wanted.0).min(room.width * 0.94), px(wanted.1).min(room.height * 0.94));
-    WindowBounds::centered(None, fits, cx)
+    let demo = std::env::var("MURMURE_DEMO").unwrap_or_default();
+    let wanted = if demo.ends_with("-wide") { (1200.0, 768.0) } else { SIZE };
+    let Some(room) = cx.primary_display().map(|display| display.visible_bounds()) else {
+        return WindowBounds::centered(None, size(px(wanted.0), px(wanted.1)), cx);
+    };
+    let fits = size(px(wanted.0).min(room.size.width * 0.94), px(wanted.1).min(room.size.height * 0.94));
+    let top = island.upgrade().is_none_or(|i| matches!(i.read(cx).voice().config().bar.as_str(), "top" | "hidden"));
+    let y = if top { room.top() + px(64.) } else { room.bottom() - fits.height - px(76.) };
+    let origin = point(room.center().x - fits.width / 2., y.max(room.top()));
+    WindowBounds::Windowed(Bounds { origin, size: fits })
 }
 
 pub struct Control {
@@ -140,6 +137,10 @@ pub struct Control {
     side_open: bool,
     /// When it last began to open or close.
     side_moved: Option<Instant>,
+    /// The user wants it above the other windows, while it is small.
+    pinned: bool,
+    /// It is, as far as Windows knows.
+    on_top: bool,
     /// « Tout effacer » was clicked once.
     erasing_all: bool,
     /// It has the keyboard.
@@ -158,13 +159,7 @@ impl Control {
         cx: &mut Context<Self>,
     ) -> Self {
         if let Some(hwnd) = Hwnd::from_window(window) {
-            // From another thread: the messages it sends would arrive re-entrantly.
-            std::thread::spawn(move || {
-                hwnd.dark_title_bar();
-                if win::has_system_backdrop() {
-                    hwnd.acrylic();
-                }
-            });
+            hwnd.dress();
         }
         let key_input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(t!("key.paste")));
         cx.subscribe_in(&key_input, window, |this, _, event: &InputEvent, window, cx| {
@@ -197,6 +192,8 @@ impl Control {
             list_open: false,
             side_open: !places::read().side_closed,
             side_moved: None,
+            pinned: !places::read().unpinned,
+            on_top: false,
             erasing_all: false,
             active: false,
             place: [0.0; 4],
@@ -236,7 +233,7 @@ impl Control {
         }
         if place == self.place && place != self.kept {
             self.kept = place;
-            std::thread::spawn(move || places::change(|places| places.window = Some(place)));
+            std::thread::spawn(move || places::change(|places| places.panel = Some(place)));
         }
         self.place = place;
     }
@@ -258,6 +255,13 @@ impl Control {
         self.active = window.is_window_active();
         if self.ticks.is_multiple_of(10) {
             self.keep_place(window);
+        }
+        let on_top = self.pinned && !Self::is_wide(window);
+        if on_top != self.on_top
+            && let Some(hwnd) = Hwnd::from_window(window)
+        {
+            self.on_top = on_top;
+            hwnd.keep_on_top(on_top);
         }
         let moved = self.follow_talk(window, cx);
         if let Some(test) = &self.test {
@@ -466,7 +470,7 @@ impl Control {
         let shortcuts = (!beside).then(|| {
             div()
                 .h_full()
-                .pr(px(6.))
+                .pr(px(2.))
                 .flex()
                 .flex_none()
                 .items_center()
@@ -474,6 +478,28 @@ impl Control {
                 .child(shortcut("new", "icons/square-pen.svg", Page::Talk))
                 .child(shortcut("settings", "icons/settings-2.svg", Page::Settings))
         });
+        // Small, it is a panel: a pin and a cross. Large, a window like the others.
+        let pin = if self.pinned { "icons/pin.svg" } else { "icons/pin-off.svg" };
+        let pin = Self::title_button("pin", pin).when(self.pinned, |s| s.bg(ink(0.08))).on_click(cx.listener(
+            |this, _, _, cx| {
+                this.pinned = !this.pinned;
+                let unpinned = !this.pinned;
+                std::thread::spawn(move || places::change(|places| places.unpinned = unpinned));
+                cx.notify();
+            },
+        ));
+        let ends = if wide {
+            div()
+                .h_full()
+                .flex()
+                .flex_none()
+                .child(button("minimize", "icons/window-minimize.svg", WindowControlArea::Min))
+                .child(button("maximize", middle, WindowControlArea::Max))
+                .child(button("close", "icons/window-close.svg", WindowControlArea::Close))
+        } else {
+            let ends = div().h_full().pr(px(8.)).flex().flex_none().items_center().gap(px(2.));
+            ends.child(pin).child(viewer::close_button())
+        };
         div()
             .h(px(TITLE_H))
             .flex_none()
@@ -498,9 +524,7 @@ impl Control {
                     .window_control_area(WindowControlArea::Drag),
             )
             .children(shortcuts)
-            .child(button("minimize", "icons/window-minimize.svg", WindowControlArea::Min))
-            .child(button("maximize", middle, WindowControlArea::Max))
-            .child(button("close", "icons/window-close.svg", WindowControlArea::Close))
+            .child(ends)
     }
 
     fn title_button(id: &'static str, icon: &'static str) -> Stateful<Div> {
@@ -523,7 +547,7 @@ impl Control {
             .on_click(cx.listener(|this, _, window, cx| this.toggle_side(window, cx)))
     }
 
-    fn is_wide(window: &Window) -> bool {
+    pub(self) fn is_wide(window: &Window) -> bool {
         f32::from(window.viewport_size().width) >= WIDE
     }
 
@@ -882,6 +906,23 @@ impl Control {
             mouse("forward", t!("mouse.forward"), t!("mouse.forward_says")),
             mouse("middle", t!("mouse.middle"), t!("mouse.middle_says")),
         ];
+        let lives = self.island.upgrade().map(|i| i.read(cx).voice().config().bar.clone()).unwrap_or_default();
+        let bar = |id: &'static str, name: &str, says: &str| Choice {
+            title: name.into(),
+            says: says.into(),
+            picked: lives == id,
+            in_use: false,
+            dim: false,
+            aside: Aside::Nothing,
+            action: Action::Bar(id),
+        };
+        let bar = vec![
+            bar("top", t!("place.top"), t!("place.top_says")),
+            bar("bottom", t!("place.bottom"), t!("place.bottom_says")),
+            bar("floating", t!("place.floating"), t!("place.floating_says")),
+            bar("hidden", t!("place.hidden"), t!("place.hidden_says")),
+        ];
+        let bar = self.segments(t!("place.title"), bar, None, cx);
         let sends = self.island.upgrade().map(|i| i.read(cx).voice().config().send.clone()).unwrap_or_default();
         let send = |id: &'static str, name: &str, says: &str| Choice {
             title: name.into(),
@@ -949,6 +990,7 @@ impl Control {
             .flex()
             .flex_col()
             .gap(px(26.))
+            .child(Self::group(t!("place.group"), vec![bar]))
             .child(Self::group(t!("menu.microphone"), microphones))
             .child(Self::group(t!("bar.transcribing"), providers))
             .child(Self::group(t!("window.questions"), questions))
@@ -1390,7 +1432,7 @@ impl Render for Control {
         let full = f32::from(window.viewport_size().width);
         let wide = Self::is_wide(window);
         let out = self.side_out(wide);
-        if self.side_moved.is_some_and(|at| at.elapsed() < SLIDE) {
+        if self.side_moved.is_some_and(|at| at.elapsed() < SLIDE) || self.is_sliding(cx) {
             window.request_animation_frame();
         }
         let sheet = |id: &'static str, page: Div| {
@@ -1441,7 +1483,7 @@ impl Render for Control {
                     this.toggle_side(window, cx);
                 }
             }))
-            .bg(linear_gradient(180., linear_color_stop(rgba(GLASS_TOP), 0.), linear_color_stop(rgba(GLASS), 1.)))
+            .bg(win::smoked_glass())
             .children((wide && out > 0.0).then(|| {
                 // It slides out whole: its lines do not fold while it moves.
                 let side = self.side(true, cx).absolute().top_0().bottom_0().right_0();

@@ -1,7 +1,6 @@
 //! The floating island: a small pill at the bottom of the screen that grows
 //! into a voice bar while listening and into a card when the agent answers.
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -12,13 +11,12 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent::{self, ASSISTANTS, Asking, Conversation, Failure, Reply, SignInRequired, State};
-use crate::answer;
+use crate::agent::{self, ASSISTANTS, Asking, State};
 use crate::audio::{self, Kind, Meter, Microphone};
 use crate::cloud::{Cloud, PROVIDERS};
 use crate::config::{self, Config};
 use crate::glass::Glass;
-use crate::history::{self, Exchange};
+use crate::history;
 use crate::i18n;
 use crate::journal;
 use crate::keys;
@@ -29,7 +27,7 @@ use crate::speech::{self, Speech};
 use crate::t;
 use crate::tray::{Tray, Wish};
 use crate::voice::{self, Mode, Voice};
-use crate::win::Hwnd;
+use crate::win::{Edge, Hwnd};
 use crate::window::{self, Control, Page};
 
 /// Smoked glass: dark, slightly blue tints over the blurred desktop, light
@@ -59,16 +57,12 @@ pub mod color {
     pub const FOREGROUND: u32 = 0xe9e9ef;
     pub const ACCENT: u32 = 0x169ad8;
     pub const WARNING: u32 = 0xe9b35f;
-    pub const DESTRUCTIVE: u32 = 0xef4444;
+    /// Around the island, so that it shows on a black screen (RGBA).
+    pub const RIM: u32 = 0xffffff2e;
 }
 
 const UI_FONT: &str = "Segoe UI Variable Text";
 pub const CODE_FONT: &str = "Cascadia Mono";
-
-/// Answer panel width and tallest height; past it the conversation scrolls.
-const PANEL_W: f32 = 500.0;
-const PANEL_MAX_H: f32 = 540.0;
-const PANEL_RADIUS: f32 = 20.0;
 
 const BAR_COUNT: usize = 24;
 
@@ -79,9 +73,6 @@ const LINGER_TICKS: u8 = 45;
 const REST_W: f32 = 72.0;
 const REST_H: f32 = 26.0;
 const PILL_W: f32 = 400.0;
-/// One line of a list, and the title above it.
-const ROW_H: f32 = 32.0;
-const TITLE_H: f32 = 28.0;
 /// The menu the bar grows into: its lines, and the sentence under a list.
 const MENU_ROW_H: f32 = 36.0;
 const MENU_SAYS_H: f32 = 64.0;
@@ -90,15 +81,18 @@ const MENU_PAD: f32 = 6.0;
 const MAX_MICROPHONES: usize = 4;
 /// Agents of Orca in the menu: what fits in the window.
 const MAX_AGENTS: usize = 9;
-/// The settings have columns 0 and 1; models, efforts and assistants come next.
-const MODEL_COLUMN: usize = 2;
-const ASSISTANT_COLUMN: usize = 4;
-/// Lines of models shown at once: OpenCode may offer dozens. The half line tells
-/// that there is more below.
-const MODEL_ROWS: f32 = 5.5;
 /// In `config.toml`, the choice of our own server.
 const SERVER: &str = "serveur";
 const PILL_H: f32 = 44.0;
+
+/// Welded to an edge, after CodeNotch: at rest, a tab as thin as it can be while its
+/// mark still reads; then a black shape that grows out of the edge, whose corners flare
+/// where it meets it.
+const TAB_W: f32 = 96.0;
+const TAB_H: f32 = 13.0;
+const FLARE: f32 = 14.0;
+/// The mouse often crosses the edge of the screen: it opens for one that stays.
+const DWELL_TICKS: u8 = 4;
 
 fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t
@@ -154,7 +148,6 @@ impl HoverMotion {
 }
 
 // Lucide icons bundled by gpui-kit-assets.
-const ICON_MIC: &str = "icons/mic.svg";
 const ICON_ASK: &str = "icons/message-circle.svg";
 const ICON_BACK: &str = "icons/chevron-left.svg";
 const ICON_MORE: &str = "icons/chevron-right.svg";
@@ -162,13 +155,11 @@ const ICON_SETTINGS: &str = "icons/settings-2.svg";
 const ICON_EDIT: &str = "icons/pencil.svg";
 const ICON_SHOW: &str = "icons/eye.svg";
 const ICON_HIDE: &str = "icons/eye-off.svg";
-const ICON_OPEN: &str = "icons/chevron-down.svg";
 pub const ICON_X: &str = "icons/x.svg";
 const ICON_STOP: &str = "icons/square.svg";
 pub const ICON_GLOBE: &str = "icons/globe.svg";
 pub const ICON_SEND: &str = "icons/arrow-up.svg";
 pub const ICON_ALERT: &str = "icons/circle-alert.svg";
-const ICON_WINDOW: &str = "icons/app-window.svg";
 pub const ICON_FAST: &str = "icons/zap.svg";
 pub const ICON_COPY: &str = "icons/copy.svg";
 pub const ICON_PASTE: &str = "icons/corner-down-left.svg";
@@ -178,7 +169,6 @@ enum Phase {
     Idle,
     Listening,
     Thinking,
-    Typing,
 }
 
 /// What the menu shows: what is in use now, or the choices for one of them.
@@ -274,6 +264,8 @@ pub enum Action {
     Send(&'static str),
     /// Seconds the microphone stays open. `None`: always.
     MicStays(Option<u64>),
+    /// Where the bar lives: see `Config::bar`.
+    Bar(&'static str),
 }
 
 /// A short message above the idle capsule, with an optional button. It leaves
@@ -349,11 +341,6 @@ fn no_microphone() -> Notice {
 /// so clicks around the island reach the windows behind it.
 const WINDOW_SIZE: (f32, f32) = (520.0, 560.0);
 
-struct Turn {
-    question: String,
-    reply: Result<Reply, Failure>,
-}
-
 /// What became of a recording made for the window.
 pub enum Said {
     /// The words, what they sounded like, and what went wrong on the way.
@@ -372,6 +359,36 @@ pub struct Ears {
     pub transcribing: Option<Option<&'static str>>,
 }
 
+/// The shape of an island of that size welded to an edge, and the line around it. The
+/// flares are outside `bounds`. Drawn for the top, and turned over for the bottom.
+fn welded_outline(bounds: Bounds<Pixels>, radius: f32, edge: Edge) -> (Option<Path>, Option<Path>) {
+    /// Where the handles of a curve go to make a quarter of a circle.
+    const ROUND: f32 = 0.5523;
+    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let r = radius.min(h / 2.).min(w / 2.);
+    let flare = FLARE.min(h - r).max(0.);
+    let at = |x: f32, y: f32| {
+        let y = if edge == Edge::Top { y } else { h - y };
+        bounds.origin + point(px(x), px(y))
+    };
+    let trace = |mut path: PathBuilder, closed: bool| {
+        let (f, near, k) = (flare, flare * (1. - ROUND), r * (1. - ROUND));
+        path.move_to(at(-f, 0.));
+        path.cubic_bezier_to(at(0., f), at(-near, 0.), at(0., near));
+        path.line_to(at(0., h - r));
+        path.cubic_bezier_to(at(r, h), at(0., h - k), at(k, h));
+        path.line_to(at(w - r, h));
+        path.cubic_bezier_to(at(w, h - r), at(w - k, h), at(w, h - k));
+        path.line_to(at(w, f));
+        path.cubic_bezier_to(at(w + f, 0.), at(w, near), at(w + near, 0.));
+        if closed {
+            path.close();
+        }
+        path.build().ok()
+    };
+    (trace(PathBuilder::fill(), true), trace(PathBuilder::stroke(px(1.)), false))
+}
+
 type Shortcut = (Modifiers, Code, &'static [&'static str]);
 
 /// A shortcut released sooner than this was tapped, not held.
@@ -382,9 +399,6 @@ pub struct Island {
     hovered: bool,
     /// Live transcript while listening.
     heard: String,
-    /// Question being answered.
-    pending: Option<String>,
-    turns: Vec<Turn>,
     notice: Option<Notice>,
     /// The settings, while they are open.
     settings: Option<Settings>,
@@ -404,8 +418,6 @@ pub struct Island {
     demo: bool,
     /// The icon by the clock.
     tray: Option<Tray>,
-    /// The models and efforts are shown above the composer; the line under the mouse.
-    models: Option<Option<(usize, usize)>>,
     /// The ordinary window, while it is open.
     control: Option<(AnyWindowHandle, WeakEntity<Control>)>,
     /// The recording is for the window, which shows it in place of the bar.
@@ -416,19 +428,6 @@ pub struct Island {
     /// Masked, and apart from the question: a key must never be sent as one.
     key_input: Entity<InputState>,
     levels: VecDeque<f32>,
-    conversation: Conversation,
-    /// Its name in `history`.
-    talk: String,
-    /// Bumped when the user closes the panel, so late answers are dropped.
-    generation: u64,
-    /// When the pending question was asked.
-    asked_at: Instant,
-    /// The sign-in command was just copied.
-    copied: bool,
-    /// Height the answer panel took at its last layout.
-    panel_h: Rc<Cell<f32>>,
-    scroll: ScrollHandle,
-    input: Entity<InputState>,
     focus: FocusHandle,
     meter: Meter,
     /// Windows' own recognizer, for questions when our server is away.
@@ -436,8 +435,6 @@ pub struct Island {
     voice: Voice,
     /// What the voice server is listening for; `None` when Windows listens.
     mode: Option<Mode>,
-    /// State to come back to after a dictation.
-    resume: Phase,
     /// When the shortcut that started the recording went down.
     pressed: Option<Instant>,
     /// Started with a short press: the next press ends it.
@@ -450,12 +447,18 @@ pub struct Island {
     refresh_frames: u8,
     /// Ticks the mouse has spent outside the expanded capsule.
     leave_ticks: u8,
+    /// Ticks it has spent on the resting tab.
+    dwell_ticks: u8,
+    /// A film or a game fills the screen: the bar is not there until it is used.
+    away: bool,
     /// Ticks the capsule still stays open without the mouse, after a bar closed.
     linger_ticks: u8,
     /// Expand / fold of the idle capsule in progress, if any.
     motion: Option<HoverMotion>,
     /// Animation clock, in ticks.
     frame: u32,
+    /// Every tick, whatever happens.
+    frame_of_rest: u32,
     dictate: Option<(HotKey, &'static [&'static str])>,
     ask: Option<(HotKey, &'static [&'static str])>,
     _hotkeys: Option<GlobalHotKeyManager>,
@@ -463,15 +466,6 @@ pub struct Island {
 
 impl Island {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(t!("bar.question_hint")));
-        cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::PressEnter { .. } => this.submit(window, cx),
-            // The round button turns from "speak" into "send".
-            InputEvent::Change => cx.notify(),
-            _ => {}
-        })
-        .detach();
-
         // The first free shortcut wins: another program may already own one.
         let key_input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(t!("key.paste")));
         cx.subscribe_in(&key_input, window, |this, _, event: &InputEvent, window, cx| {
@@ -539,8 +533,6 @@ impl Island {
             phase: Phase::Idle,
             hovered: false,
             heard: String::new(),
-            pending: None,
-            turns: Vec::new(),
             notice: problem.map(Notice::text),
             settings: None,
             over: None,
@@ -552,36 +544,29 @@ impl Island {
             untranslated: true,
             demo: false,
             tray,
-            models: None,
             control: None,
             to_window: false,
             said: None,
             spoken: Vec::new(),
             key_input,
             levels: VecDeque::from(vec![0.0; BAR_COUNT]),
-            conversation: Conversation::default(),
-            talk: history::new_id(),
-            generation: 0,
-            asked_at: Instant::now(),
-            copied: false,
-            panel_h: Rc::new(Cell::new(PANEL_MAX_H)),
-            scroll: ScrollHandle::new(),
-            input,
             focus: cx.focus_handle(),
             meter: Meter::new(&config),
             speech: Speech::spawn(language),
             voice: Voice::new(config),
             mode: None,
-            resume: Phase::Idle,
             pressed: None,
             hwnd,
             glass,
             placed: None,
             refresh_frames: 0,
             leave_ticks: 0,
+            dwell_ticks: 0,
+            away: false,
             linger_ticks: 0,
             motion: None,
             frame: 0,
+            frame_of_rest: 0,
             dictate,
             ask,
             _hotkeys: hotkeys,
@@ -625,7 +610,7 @@ impl Island {
         island
     }
 
-    /// `MURMURE_DEMO=hover|menu|listening|transcribing|thinking|silence|settings|chat-settings|models|key|panel|window|diagnostic` opens the island in that
+    /// `MURMURE_DEMO=hover|menu|listening|transcribing|silence|settings|key|window|talk|diagnostic` opens the island in that
     /// state with sample content, to check the design without speaking.
     fn apply_demo(&mut self) {
         let Ok(demo) = std::env::var("MURMURE_DEMO") else { return };
@@ -681,7 +666,7 @@ impl Island {
                 self.phase = Phase::Thinking;
                 self.heard = "Quel temps fera-t-il demain à Lyon et est-ce qu'il faut un manteau".into();
             }
-            "settings" | "chat-settings" => {
+            "settings" => {
                 let microphone = |name: &str, kind, default| Microphone { name: name.into(), kind, default };
                 self.settings = Some(Settings::new(
                     vec![
@@ -693,20 +678,6 @@ impl Island {
                 // No mouse to keep it open.
                 self.hovered = true;
                 self.linger_ticks = u8::MAX;
-                if demo == "chat-settings" {
-                    self.turns.push(Turn {
-                        question: "Hello".into(),
-                        reply: Ok(Reply { text: "Hello ! Que puis-je faire pour toi ?".into(), sources: vec![] }),
-                    });
-                    self.notice = Some(no_microphone());
-                }
-            }
-            "models" => {
-                self.models = Some(None);
-                self.turns.push(Turn {
-                    question: "Hello, comment ça va ?".into(),
-                    reply: Ok(Reply { text: "Salut ! Ça va très bien, merci, et toi ?".into(), sources: vec![] }),
-                });
             }
             "key" => {
                 self.settings = Some(Settings::new(vec![], [false; PROVIDERS.len()]));
@@ -715,49 +686,6 @@ impl Island {
                 }
             }
             "silence" => self.notice = Some(Notice::text("Je n'ai rien entendu.")),
-            "thinking" => {
-                self.phase = Phase::Thinking;
-                self.pending = Some("Quel temps fera-t-il demain à Lyon ?".into());
-            }
-            "error" => self.turns.push(Turn {
-                question: "hello".into(),
-                reply: Err(anyhow::Error::new(SignInRequired {
-                    title: "Connexion requise",
-                    help: "Claude Code n'est pas connecté sur ce PC. Lance cette commande dans un terminal, \
-                           connecte-toi, puis réessaie."
-                        .into(),
-                    command: "claude auth login",
-                })
-                .into()),
-            }),
-            "chat" => {
-                for n in 1..=3 {
-                    self.turns.push(Turn {
-                        question: format!("Question {n} : comment renommer une branche Git déjà poussée sur le serveur ?"),
-                        reply: Ok(Reply {
-                            text: "Renomme-la en local avec `git branch -m nouveau-nom`, puis pousse-la avec \
-                                   `git push -u origin nouveau-nom`.\n\nSupprime ensuite l'ancienne sur le serveur \
-                                   avec `git push origin --delete ancien-nom`. Préviens les autres : ils devront \
-                                   récupérer la nouvelle branche."
-                                .into(),
-                            sources: vec![],
-                        }),
-                    });
-                }
-                self.phase = Phase::Thinking;
-                self.pending = Some("Et si quelqu'un a déjà travaillé dessus ?".into());
-                self.scroll.scroll_to_bottom();
-            }
-            "panel" => self.turns.push(Turn {
-                question: "Quel temps fera-t-il demain à Lyon ?".into(),
-                reply: Ok(Reply {
-                    text: "Demain à Lyon, temps sec et ensoleillé le matin, quelques nuages l'après-midi. Entre 2 °C au lever du jour et 9 °C l'après-midi, vent faible du nord.".into(),
-                    sources: vec![
-                        crate::agent::Source { title: "Prévisions météo Lyon".into(), url: "https://example.com/meteo".into() },
-                        crate::agent::Source { title: "Bulletin régional".into(), url: "https://example.com/bulletin".into() },
-                    ],
-                }),
-            }),
             _ => {}
         }
     }
@@ -787,7 +715,6 @@ impl Island {
             self.cancel_for_window(cx);
         }
         if std::mem::take(&mut self.untranslated) {
-            self.input.update(cx, |input, cx| input.set_placeholder(t!("bar.question_hint"), window, cx));
             self.key_input.update(cx, |input, cx| input.set_placeholder(t!("key.paste"), window, cx));
             cx.notify();
         }
@@ -828,7 +755,7 @@ impl Island {
         }
 
         while let Some(event) = self.voice.try_recv() {
-            self.on_voice(event, window, cx);
+            self.on_voice(event, cx);
         }
 
         while let Some(event) = self.speech.try_recv() {
@@ -842,12 +769,12 @@ impl Island {
                     let text = if text.is_empty() { std::mem::take(&mut self.heard) } else { text };
                     self.heard.clear();
                     if text.trim().is_empty() {
-                        if self.phase == Phase::Thinking && self.pending.is_none() {
+                        if self.phase == Phase::Thinking {
                             self.phase = Phase::Idle;
                             self.complain(Notice::text(t!("speech.nothing")));
                         }
                     } else {
-                        self.heard_question(text, window, cx);
+                        self.heard_question(text, cx);
                     }
                 }
                 speech::Event::Error(message) => {
@@ -896,9 +823,27 @@ impl Island {
         self.expire_notice(cx);
         // Over the bar they leave with the mouse, but not with a half-typed key.
         let typing_key = self.settings.as_ref().is_some_and(|s| s.entering.is_some());
-        if self.settings.is_some() && !self.hovered && !self.panel_open() && !typing_key {
+        if self.settings.is_some() && !self.hovered && !typing_key {
             self.close_settings(cx);
         }
+
+        if self.frame_of_rest.is_multiple_of(15) {
+            let front = Hwnd::of_another_app().filter(|front| self.hwnd.is_some_and(|own| own.same_screen(*front)));
+            let away = self.edge().is_some() && front.is_some_and(Hwnd::fills_its_screen);
+            if away != self.away {
+                self.away = away;
+                cx.notify();
+            }
+        }
+        // A screen, its scale or the taskbar may change: the island goes back to its edge.
+        if let (true, Some(edge), Some(h)) = (self.frame_of_rest.is_multiple_of(90), self.edge(), self.hwnd) {
+            std::thread::spawn(move || {
+                if !Hwnd::is_dragged() {
+                    h.weld(edge, WINDOW_SIZE.0, WINDOW_SIZE.1);
+                }
+            });
+        }
+        self.frame_of_rest = self.frame_of_rest.wrapping_add(1);
 
         let shape = self.window_size();
         // The region is in physical pixels: cut it again when the island is
@@ -907,14 +852,17 @@ impl Island {
         if Some(placed) != self.placed {
             let initial = self.placed.is_none();
             self.placed = Some(placed);
+            let edge = self.edge();
             // Win32 calls run on another thread: made from here, inside a GPUI
             // update, the messages they send would arrive re-entrantly.
             if let Some(h) = self.hwnd {
                 std::thread::spawn(move || {
-                    if initial {
-                        h.place(h.anchor(true), WINDOW_SIZE.0, WINDOW_SIZE.1);
+                    match edge {
+                        Some(edge) if initial => h.weld(edge, WINDOW_SIZE.0, WINDOW_SIZE.1),
+                        None if initial => h.place(h.anchor(true), WINDOW_SIZE.0, WINDOW_SIZE.1),
+                        _ => {}
                     }
-                    h.set_region(shape.0, shape.1);
+                    h.set_region(shape.0, shape.1, edge);
                 });
                 if initial {
                     self.refresh_frames = 4;
@@ -929,22 +877,18 @@ impl Island {
     }
 
     /// Hold the shortcut while speaking, or tap it to start and tap it again to
-    /// finish. The dictation shortcut asks a question instead while the user is
-    /// writing to the agent in the island.
+    /// finish. Both ask a question when a conversation is in front.
     fn shortcut_down(&mut self, dictate: bool, cx: &mut Context<Self>) {
         match self.phase {
             Phase::Listening => self.stop_listening(cx),
             Phase::Thinking => {}
-            Phase::Idle | Phase::Typing => {
+            Phase::Idle => {
                 if self.window_listens(cx) {
                     self.listen_for_window(false, cx);
                     self.pressed = Some(Instant::now());
                     return;
                 }
-                let to_agent =
-                    (self.phase == Phase::Typing || self.panel_open()) && self.hwnd.is_some_and(Hwnd::in_front);
-                if dictate && !to_agent {
-                    self.resume = self.phase;
+                if dictate {
                     self.start_voice(Mode::Dictation, cx);
                 } else {
                     self.start_listening(cx);
@@ -967,7 +911,7 @@ impl Island {
         }
     }
 
-    fn on_voice(&mut self, event: voice::Event, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_voice(&mut self, event: voice::Event, cx: &mut Context<Self>) {
         let dictation = self.mode == Some(Mode::Dictation);
         match event {
             voice::Event::Partial(text) => {
@@ -982,7 +926,7 @@ impl Island {
             }
             voice::Event::Question(text) => {
                 self.end_voice();
-                self.heard_question(text, window, cx);
+                self.heard_question(text, cx);
                 return;
             }
             voice::Event::Written { to, sent, shell } => {
@@ -1045,18 +989,17 @@ impl Island {
         }
     }
 
-    fn heard_question(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.to_window) {
-            self.phase = Phase::Idle;
-            let cut = self.meter.failed().then(|| t!("microphone.unplugged_midway"));
-            self.said = Some(Said::Question(text, history::trace(&std::mem::take(&mut self.spoken)), cut));
-            cx.notify();
-        } else {
-            self.ask(text, window, cx);
-            if self.meter.failed() {
-                self.notice = Some(Notice::text(t!("microphone.unplugged_midway")));
-            }
+    /// The conversation takes it from there. Asked from the bar, it opens for that: on a
+    /// new one, or on the one already in sight.
+    fn heard_question(&mut self, text: String, cx: &mut Context<Self>) {
+        let asked_there = std::mem::take(&mut self.to_window);
+        self.phase = Phase::Idle;
+        let cut = self.meter.failed().then(|| t!("microphone.unplugged_midway"));
+        self.said = Some(Said::Question(text, history::trace(&std::mem::take(&mut self.spoken)), cut));
+        if !asked_there {
+            self.open_window(Page::Talk, None, cx);
         }
+        cx.notify();
     }
 
     /// What the bar shows: at rest while it listens for the window.
@@ -1071,7 +1014,7 @@ impl Island {
 
     /// Records a question for the window. With `hands_free`, silence ends it.
     pub fn listen_for_window(&mut self, hands_free: bool, cx: &mut Context<Self>) {
-        if !matches!(self.phase, Phase::Idle | Phase::Typing) {
+        if self.phase != Phase::Idle {
             return;
         }
         self.start_listening(cx);
@@ -1098,7 +1041,6 @@ impl Island {
             self.speech.send(speech::Command::Stop);
         }
         self.voice.cancel();
-        self.resume = Phase::Idle;
         self.end_voice();
         cx.notify();
     }
@@ -1171,7 +1113,7 @@ impl Island {
         self.meter.stop();
         self.heard.clear();
         self.mode = None;
-        self.phase = self.resume;
+        self.phase = Phase::Idle;
     }
 
     /// Expands the idle capsule while the mouse is over it and folds it back
@@ -1180,12 +1122,17 @@ impl Island {
     /// mouse left.
     fn track_hover(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.hwnd else { return };
-        if self.shown() != Phase::Idle || self.panel_open() {
+        if self.shown() != Phase::Idle {
             self.leave_ticks = 0;
             return;
         }
         let (w, height) = self.window_size();
-        let over = h.cursor_over(w, height);
+        let over = h.cursor_over(w, height, self.edge());
+        let waits = over && !self.hovered && self.edge().is_some() && self.dwell_ticks < DWELL_TICKS;
+        self.dwell_ticks = if waits { self.dwell_ticks + 1 } else { 0 };
+        if waits {
+            return;
+        }
         if over {
             self.leave_ticks = 0;
             self.linger_ticks = 0;
@@ -1237,9 +1184,8 @@ impl Island {
         cx.spawn(async move |this, cx| {
             let settings = read.await;
             let _ = this.update(cx, |island, cx| {
-                if matches!(island.phase, Phase::Idle | Phase::Typing) {
+                if island.phase == Phase::Idle {
                     island.notice = None;
-                    island.models = None;
                     island.settings = Some(settings);
                     if orca::installed() {
                         island.look_for_agents(cx);
@@ -1326,6 +1272,12 @@ impl Island {
                 self.meter.set_stay(self.voice.config());
                 self.remember("keep_mic_open", seconds.is_none());
                 self.remember("mic_stays_seconds", seconds.unwrap_or_default() as i64);
+            }
+            Action::Bar(id) => {
+                self.voice.edit(|config| config.bar = id.into());
+                self.remember("bar", id);
+                // Placed again at the next tick, at its new place.
+                (self.placed, self.motion, self.hovered) = (None, None, false);
             }
             Action::Send(id) => {
                 self.voice.edit(|config| config.send = id.into());
@@ -1502,7 +1454,6 @@ impl Island {
     /// Dictation from a click.
     fn dictate(&mut self, cx: &mut Context<Self>) {
         if self.phase == Phase::Idle {
-            self.resume = Phase::Idle;
             self.give_focus_back();
             // The dictation first looks at the app in front: let it come back.
             cx.spawn(async move |this, cx| {
@@ -1520,10 +1471,6 @@ impl Island {
 
     /// True when there was something to leave.
     fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.models.take().is_some() {
-            cx.notify();
-            return true;
-        }
         let Some(settings) = &mut self.settings else { return false };
         if settings.entering.take().is_some() {
             self.key_input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1622,15 +1569,40 @@ impl Island {
         }
     }
 
-    fn panel_open(&self) -> bool {
-        !self.turns.is_empty() || self.pending.is_some()
+    /// The edge it is welded to. `None` when it floats.
+    fn edge(&self) -> Option<Edge> {
+        match self.voice.config().bar.as_str() {
+            "floating" => None,
+            "bottom" => Some(Edge::Bottom),
+            _ => Some(Edge::Top),
+        }
     }
 
-    /// Logical size of the visible (and clickable) shape, bottom-centred in
-    /// the window.
+    /// Nothing to show until it is used.
+    fn is_gone(&self) -> bool {
+        let used = self.settings.is_some() || self.notice.is_some() || self.hovered;
+        let at_rest = self.shown() == Phase::Idle && !used && self.motion.is_none();
+        at_rest && (self.away || self.voice.config().bar == "hidden")
+    }
+
+    /// Logical size of the visible (and clickable) shape, centred in the window, at
+    /// its bottom or at the top when it is welded there.
     fn window_size(&self) -> (f32, f32) {
-        if self.panel_open() {
-            return (PANEL_W, self.panel_h.get());
+        if self.is_gone() {
+            return (0.0, 0.0);
+        }
+        if self.edge().is_some() {
+            // With its flares, and nothing between it and the edge.
+            let wide = PILL_W + 2.0 * FLARE;
+            return match self.shown() {
+                Phase::Idle if self.settings.is_some() || self.notice.is_some() => {
+                    (wide, self.menu_height() + self.notice_height() + PILL_H + 8.0)
+                }
+                // The spring goes a little too far before it settles.
+                Phase::Idle if self.hovered || self.motion.is_some() => (wide + 8.0, PILL_H + 6.0),
+                Phase::Idle => (TAB_W + 2.0 * FLARE, TAB_H + 2.0),
+                Phase::Listening | Phase::Thinking => (wide, PILL_H + 2.0),
+            };
         }
         match self.shown() {
             Phase::Idle if self.settings.is_some() => {
@@ -1642,7 +1614,6 @@ impl Island {
             // Resting: just the capsule plus a few pixels to grab it by.
             Phase::Idle => (84.0, 36.0),
             Phase::Listening | Phase::Thinking => (PILL_W + 20.0, 56.0),
-            Phase::Typing => (460.0, 64.0),
         }
     }
 
@@ -1650,7 +1621,6 @@ impl Island {
         if self.phase == Phase::Listening || self.phase == Phase::Thinking {
             return;
         }
-        self.resume = Phase::Idle;
         if self.voice.ready() {
             self.start_voice(Mode::Question, cx);
             return;
@@ -1702,165 +1672,27 @@ impl Island {
         cx.notify();
     }
 
+    /// Nothing will be written nor asked. A question leaves the bar open, for long enough
+    /// to pick something else.
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.mode == Some(Mode::Dictation) {
-            self.voice.cancel();
-            self.end_voice();
-            cx.notify();
+        if self.phase == Phase::Idle {
             return;
         }
-        if self.phase == Phase::Listening && self.mode.is_some() {
-            self.voice.cancel();
-            self.end_voice();
-            if self.panel_open() {
-                cx.notify();
-                return;
-            }
-            // `close` returns to the open capsule when it leaves a bar.
-            self.phase = Phase::Listening;
-        } else if self.phase == Phase::Listening {
-            self.meter.stop();
+        let question = self.mode != Some(Mode::Dictation);
+        if self.mode.is_none() {
             self.speech.send(speech::Command::Stop);
-            self.heard.clear();
-            // In a conversation, only the recording is dropped.
-            if self.panel_open() {
-                self.phase = Phase::Idle;
-                cx.notify();
-                return;
-            }
         }
-        self.close(cx);
-    }
-
-    /// Gives up on the pending question and keeps the conversation.
-    fn stop_answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.voice.cancel();
-        self.mode = None;
-        self.generation += 1;
-        self.pending = None;
-        self.phase = if self.turns.is_empty() { Phase::Typing } else { Phase::Idle };
-        self.focus_input(window, cx);
-        cx.notify();
-    }
-
-    /// Sends what is typed in the input.
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let question = self.input.read(cx).value().to_string();
-        self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        self.spoken.clear();
-        self.ask(question, window, cx);
-    }
-
-    /// Asks the last question again, in place of its failed answer.
-    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(turn) = self.turns.pop() {
-            self.ask(turn.question, window, cx);
+        self.end_voice();
+        if question {
+            self.hovered = true;
+            self.linger_ticks = LINGER_TICKS;
+            (self.leave_ticks, self.motion) = (0, None);
         }
-    }
-
-    /// Back to idle. Leaving the typing, listening or thinking bar returns to
-    /// the open capsule, for long enough to pick another action; leaving the
-    /// answer panel returns to the resting one.
-    fn close(&mut self, cx: &mut Context<Self>) {
-        self.settings = None;
-        self.models = None;
-        let from_bar = self.phase != Phase::Idle && !self.panel_open();
-        self.meter.stop();
-        self.voice.cancel();
-        self.mode = None;
-        self.generation += 1;
-        self.phase = Phase::Idle;
-        self.pending = None;
-        self.turns.clear();
-        self.notice = None;
-        self.hovered = from_bar;
-        self.linger_ticks = if from_bar { LINGER_TICKS } else { 0 };
-        self.leave_ticks = 0;
-        self.motion = None;
-        self.conversation.clear();
-        self.talk = history::new_id();
-        cx.notify();
-    }
-
-    fn start_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.phase = Phase::Typing;
-        self.notice = None;
-        self.settings = None;
-        self.focus_input(window, cx);
-        cx.notify();
-    }
-
-    fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
-        window.activate_window();
-        let handle = self.input.read(cx).focus_handle(cx);
-        window.focus(&handle, cx);
-    }
-
-    fn ask(&mut self, question: String, window: &mut Window, cx: &mut Context<Self>) {
-        let question = question.trim().to_string();
-        if question.is_empty() {
-            return;
-        }
-        self.phase = Phase::Thinking;
-        self.notice = None;
-        self.settings = None;
-        self.models = None;
-        if !self.panel_open() {
-            // Not laid out yet: allow the full height until it is measured.
-            self.panel_h.set(PANEL_MAX_H);
-        }
-        self.pending = Some(question.clone());
-        self.asked_at = Instant::now();
-        self.copied = false;
-        self.scroll.scroll_to_bottom();
-        // The input is replaced while waiting: keep Escape working.
-        window.focus(&self.focus, cx);
-        let generation = self.generation;
-        let mut conversation = self.conversation.clone();
-        let voice = history::trace(&std::mem::take(&mut self.spoken));
-        let config = self.voice.config().clone();
-        let task = cx.background_spawn(async move {
-            let reply = conversation.ask(&question, &config).map_err(Failure::from);
-            (conversation, question, reply)
-        });
-        let own = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let (conversation, question, reply) = task.await;
-            let _ = Self::in_own_window(&this, own, cx, |island, window, cx| {
-                if island.generation != generation {
-                    return;
-                }
-                if let Ok(reply) = &reply {
-                    let (question, by) = (question.clone(), conversation.by().to_string());
-                    let exchange = Exchange { question, reply: reply.clone(), by, voice };
-                    let keep = island.voice.config().keep_conversations;
-                    history::add(&island.talk, &exchange, conversation.clone(), keep);
-                    island.notice = conversation.note().map(Notice::text);
-                    island.conversation = conversation;
-                }
-                island.pending = None;
-                island.phase = Phase::Idle;
-                island.turns.push(Turn { question, reply });
-                // Read a long answer from its start.
-                island.scroll.scroll_to_top_of_item(island.turns.len() - 1);
-                island.focus_input(window, cx);
-                cx.notify();
-            });
-        })
-        .detach();
         cx.notify();
     }
 
     // ---------------------------------------------------------------- render
-
-    fn icon_button(
-        id: &'static str,
-        icon: &'static str,
-        filled: bool,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        Self::icon_button_sized(id, icon, filled, 32., on_click)
-    }
 
     fn icon_button_sized(
         id: &'static str,
@@ -1897,10 +1729,10 @@ impl Island {
 
     /// Left mouse down on the island's background drags the window.
     fn drag(&self) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        let hwnd = self.hwnd;
+        let (hwnd, edge) = (self.hwnd, self.edge());
         move |_, _, _| {
             if let Some(h) = hwnd {
-                h.start_drag();
+                h.start_drag(edge);
             }
         }
     }
@@ -1957,6 +1789,35 @@ impl Island {
         .inset_0()
     }
 
+    /// What the bar is made of. Floating, smoked glass with a bright hairline. Welded, a
+    /// black that goes on from the edge of the screen, flares included. What is added to
+    /// it later comes on top.
+    fn skin(&self, body: Div, radius: f32, fill: Background) -> Div {
+        let body = body.relative().border_1();
+        let Some(edge) = self.edge() else {
+            return body.rounded(px(radius)).bg(fill).border_color(rgba(color::EDGE)).child(self.glass(radius));
+        };
+        let glass = self.glass.clone();
+        let shape = canvas(
+            move |_, _, _| {
+                if let Some(glass) = &glass {
+                    glass.set_shape(0., 0., 0., 0., 0.);
+                }
+            },
+            move |bounds, _, window, _| {
+                let (fill, rim) = welded_outline(bounds, radius, edge);
+                if let Some(path) = fill {
+                    window.paint_path(path, gpui_kit::black());
+                }
+                if let Some(path) = rim {
+                    window.paint_path(path, rgba(color::RIM));
+                }
+            },
+        );
+        // Its own border takes the same room as the other one's.
+        body.border_color(rgba(0)).child(shape.absolute().top(px(-1.)).bottom(px(-1.)).left(px(-1.)).right(px(-1.)))
+    }
+
     /// A surface tint: see-through over glass, solid when there is none.
     fn tint(&self, over_glass: u32) -> Rgba {
         rgba(if self.glass.is_some() { over_glass } else { color::PANEL_SOLID })
@@ -1964,22 +1825,17 @@ impl Island {
 
     /// Shared shell for every pill state.
     fn pill(&self, width: f32) -> Div {
-        div()
+        let body = div()
             .w(px(width))
             .h(px(44.))
             .px(px(5.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .relative()
-            .rounded_full()
-            .bg(self.tint(color::PILL))
-            .child(self.glass(PILL_H / 2.))
-            .border_1()
-            .border_color(rgba(color::EDGE))
             .text_size(px(13.))
             .text_color(rgb(color::FOREGROUND))
-            .on_mouse_down(MouseButton::Left, self.drag())
+            .on_mouse_down(MouseButton::Left, self.drag());
+        self.skin(body, PILL_H / 2., self.tint(color::PILL).into())
     }
 
     /// Shown above the bar, or above the composer during a conversation.
@@ -2067,6 +1923,9 @@ impl Island {
     }
 
     fn render_idle(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.is_gone() {
+            return div().into_any_element();
+        }
         let notice = self.render_notice(cx).map(|notice| div().w(px(PILL_W)).child(notice));
         let bar = match &self.settings {
             Some(settings) => self.render_open_bar(settings, cx),
@@ -2078,10 +1937,12 @@ impl Island {
             .flex()
             .flex_col()
             .items_center()
-            .justify_end()
             .gap(px(6.))
-            .children(notice)
-            .child(bar)
+            // The message is on the side of the screen's middle.
+            .map(|s| match self.edge() {
+                Some(Edge::Top) => s.justify_start().child(bar).children(notice),
+                _ => s.justify_end().children(notice).child(bar),
+            })
             .into_any_element()
     }
 
@@ -2099,36 +1960,29 @@ impl Island {
                 move |menu, t| if first { menu.h(px(height * t)).opacity(t) } else { menu.opacity(t) }
             },
         );
-        div()
-            .relative()
-            .w(px(PILL_W))
+        let line = div().mx(px(14.)).h(px(1.)).bg(rgba(color::BORDER));
+        let bar = div()
+            // The hairline and the border above take the place of the pill's own.
+            .h(px(PILL_H - 2.))
+            .px(px(5.))
             .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded(px(PILL_H / 2.))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(self.tint(color::PANEL_TOP), 0.),
-                linear_color_stop(self.tint(color::PANEL), 1.),
-            ))
-            .child(self.glass(PILL_H / 2.))
-            .border_1()
-            .border_color(rgba(color::EDGE))
-            .text_color(rgb(color::FOREGROUND))
-            .child(menu)
-            .child(div().mx(px(14.)).h(px(1.)).bg(rgba(color::BORDER)))
-            .child(
-                div()
-                    // The hairline and the border above take the place of the pill's own.
-                    .h(px(PILL_H - 2.))
-                    .px(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .cursor_move()
-                    .on_mouse_down(MouseButton::Left, self.drag())
-                    .children(self.bar_parts(1.0, cx)),
-            )
+            .items_center()
+            .gap(px(4.))
+            .cursor_move()
+            .on_mouse_down(MouseButton::Left, self.drag())
+            .children(self.bar_parts(1.0, cx));
+        let fill = linear_gradient(
+            180.,
+            linear_color_stop(self.tint(color::PANEL_TOP), 0.),
+            linear_color_stop(self.tint(color::PANEL), 1.),
+        );
+        let body = div().w(px(PILL_W)).flex().flex_col().text_color(rgb(color::FOREGROUND));
+        self.skin(body, PILL_H / 2., fill)
+            // The bar stays on its edge, the menu grows away from it.
+            .map(|s| match self.edge() {
+                Some(Edge::Top) => s.child(bar).child(line).child(menu),
+                _ => s.child(menu).child(line).child(bar),
+            })
             .into_any_element()
     }
 
@@ -2486,184 +2340,6 @@ impl Island {
         [models.collect(), efforts.collect()]
     }
 
-    /// Who answers, then the same two columns and sentence as the settings, above
-    /// the composer.
-    fn render_models(&self, pointed: Option<(usize, usize)>, cx: &mut Context<Self>) -> AnyElement {
-        let asking = self.asking();
-        let assistants = self.assistant_choices();
-        let choices = self.model_choices();
-        let picked = |list: &[Choice]| list.iter().find(|c| c.picked).map_or(String::new(), |c| c.says.clone());
-        let says = match pointed {
-            Some((ASSISTANT_COLUMN, at)) => assistants.get(at).map(|c| c.says.clone()),
-            Some((column, at)) => choices[column - MODEL_COLUMN].get(at).map(|c| c.says.clone()),
-            None => None,
-        };
-        let says = says.filter(|says| !says.is_empty()).unwrap_or_else(|| {
-            let parts = [picked(&choices[0]), picked(&choices[1])].into_iter().filter(|says| !says.is_empty());
-            let both = parts.collect::<Vec<_>>().join(" ");
-            if both.is_empty() { picked(&assistants) } else { both }
-        });
-
-        let pills = assistants.into_iter().enumerate().map(|(at, choice)| {
-            let action = choice.action;
-            div()
-                .id(("assistant", at))
-                .h(px(26.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .border_1()
-                .border_color(rgba(if choice.in_use { color::BORDER } else { 0 }))
-                .when(choice.picked, |s| s.bg(rgba(color::BUBBLE)))
-                .when(!choice.picked, |s| s.hover(|s| s.bg(rgba(color::SECONDARY))))
-                .text_color(rgb(if choice.picked && !choice.dim { color::FOREGROUND } else { color::MUTED_FG }))
-                .cursor_pointer()
-                .child(choice.title)
-                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                    let Some(pointed) = &mut this.models else { return };
-                    let here = Some((ASSISTANT_COLUMN, at));
-                    if *over {
-                        *pointed = here;
-                    } else if *pointed == here {
-                        *pointed = None;
-                    }
-                    cx.notify();
-                }))
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(action.clone(), window, cx)))
-        });
-        let pills =
-            div().px(px(10.)).pt(px(8.)).pb(px(4.)).flex().flex_wrap().gap(px(2.)).text_size(px(12.)).children(pills);
-
-        let mut columns = div().flex().gap(px(8.)).px(px(8.));
-        for (column, (title, choices)) in [t!("window.model"), t!("window.effort")].into_iter().zip(choices).enumerate()
-        {
-            if choices.is_empty() {
-                continue;
-            }
-            let column = column + MODEL_COLUMN;
-            let heading = |text: String| {
-                div()
-                    .h(px(TITLE_H))
-                    .pl(px(34.))
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .text_size(px(12.))
-                    .text_color(rgb(color::MUTED_FG))
-                    .child(text)
-            };
-            let mut rows: Vec<AnyElement> = Vec::new();
-            let mut group = "";
-            for (at, choice) in choices.into_iter().enumerate() {
-                let its =
-                    if column == MODEL_COLUMN { asking.models.get(at).map_or("", |m| m.group.as_str()) } else { "" };
-                if its != group {
-                    group = its;
-                    rows.push(heading(agent::group_name(its)).into_any_element());
-                }
-                rows.push(self.render_choice(column, at, choice, cx));
-            }
-            // A list in parts has its own titles.
-            let title = (group.is_empty()).then(|| heading(title.to_string()));
-            let list_h = MODEL_ROWS * ROW_H + if title.is_none() { TITLE_H } else { 0. };
-            let rows = div()
-                .id(("models", column))
-                // The same for all: the names above must not move under the mouse.
-                .h(px(list_h))
-                .overflow_y_scroll()
-                .child(div().flex().flex_col().children(rows));
-            columns = columns.child(div().flex_1().min_w_0().flex().flex_col().children(title).child(rows));
-        }
-        div()
-            .mb(px(8.))
-            .flex()
-            .flex_col()
-            .rounded(px(16.))
-            .bg(rgb(color::BACKGROUND))
-            .border_1()
-            .border_color(rgba(color::BORDER))
-            .child(pills)
-            .child(columns)
-            .child(
-                div()
-                    .mt(px(6.))
-                    .h(px(58.))
-                    .px(px(16.))
-                    .pt(px(9.))
-                    .border_t_1()
-                    .border_color(rgba(color::BORDER))
-                    .text_size(px(12.5))
-                    .line_height(px(19.))
-                    .child(says),
-            )
-            .into_any_element()
-    }
-
-    fn render_choice(&self, column: usize, at: usize, choice: Choice, cx: &mut Context<Self>) -> AnyElement {
-        let action = choice.action;
-        // The voice is here: the brand mark rather than a tick.
-        let mark = div().w(px(18.)).flex().flex_none().justify_center();
-        let mark = match (choice.picked, choice.in_use) {
-            (true, _) => mark.child(Self::small_mark(color::ACCENT)),
-            (_, true) => mark.child(Self::small_mark(color::MUTED_FG)),
-            _ => mark,
-        };
-        let aside = match choice.aside {
-            Aside::Nothing | Aside::Project(_) => None,
-            Aside::Text(text) => Some(
-                div().flex_none().text_size(px(11.5)).text_color(rgb(color::MUTED_FG)).child(text).into_any_element(),
-            ),
-            Aside::EditKey(provider) => Some(
-                Self::icon_button_sized(
-                    "edit-key",
-                    ICON_EDIT,
-                    false,
-                    24.,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.enter_key(provider, window, cx);
-                    }),
-                )
-                .into_any_element(),
-            ),
-        };
-        div()
-            .id(ElementId::Name(format!("choice-{column}-{at}").into()))
-            .h(px(ROW_H))
-            .pl(px(8.))
-            .pr(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .text_size(px(13.))
-            .text_color(rgb(if choice.dim { color::MUTED_FG } else { color::FOREGROUND }))
-            .hover(|s| s.bg(rgba(color::SECONDARY)))
-            .child(mark)
-            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(choice.title))
-            .children(aside)
-            // A press here must not drag the island.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                let Some(pointed) = &mut this.models else { return };
-                if *over {
-                    *pointed = Some((column, at));
-                } else if *pointed == Some((column, at)) {
-                    *pointed = None;
-                }
-                cx.notify();
-            }))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(pointed) = &mut this.models {
-                    *pointed = None;
-                }
-                this.pick(action.clone(), window, cx)
-            }))
-            .into_any_element()
-    }
-
     /// In the field of a key: shows it, or hides it again.
     pub fn eye(shown: bool, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
         div()
@@ -2736,36 +2412,39 @@ impl Island {
     /// derives from `p`, so expand, fold and interruptions all stay smooth.
     fn render_capsule(&self, p: f32, cx: &mut Context<Self>) -> AnyElement {
         let mark = 1.0 - slice(p, 0.0, 0.3);
-        let mut shell = div()
-            .relative()
-            .w(px(lerp(REST_W, PILL_W, p)))
-            .h(px(lerp(REST_H, PILL_H, p)))
-            // Expanded and resting share a vertical centre: no jump.
-            .mb(px(lerp((PILL_H - REST_H) / 2., 0., p)))
-            .px(px(lerp(3., 5., p)))
+        let welded = self.edge().is_some();
+        let (rest_w, rest_h) = if welded { (TAB_W, TAB_H) } else { (REST_W, REST_H) };
+        let height = lerp(rest_h, PILL_H, p);
+        let body = div()
+            .w(px(lerp(rest_w, PILL_W, p)))
+            .h(px(height))
+            // Expanded and resting share a vertical centre: no jump. Welded, they share the edge.
+            .when(!welded, |s| s.mb(px(lerp((PILL_H - REST_H) / 2., 0., p))))
+            .cursor_move()
+            .on_mouse_down(MouseButton::Left, self.drag());
+        let mut shell =
+            self.skin(body, if welded { lerp(7., 20., p) } else { height / 2. }, self.tint(color::PILL).into());
+        if mark > 0.0 {
+            // In colour while the microphone is open, even when nobody speaks.
+            let fill = if self.meter.is_open() { color::ACCENT } else { color::MUTED_FG };
+            let tall = if welded { 0.5 } else { 1.0 };
+            shell = shell.child(
+                div().absolute().inset_0().flex().items_center().justify_center().gap(px(3.)).opacity(mark).children(
+                    [4.0, 8.0, 12.0, 8.0, 4.0]
+                        .map(move |height| div().w(px(2.)).h(px(height * tall)).rounded_full().bg(rgb(fill))),
+                ),
+            );
+        }
+        // What does not fit yet is cut here: the flares are outside.
+        let parts = div()
+            .size_full()
+            .px(px(lerp(2., 4., p)))
             .flex()
             .items_center()
             .gap(px(lerp(0., 4., p)))
             .overflow_hidden()
-            .rounded_full()
-            .bg(self.tint(color::PILL))
-            .child(self.glass(PILL_H / 2.))
-            .border_1()
-            .border_color(rgba(color::EDGE))
-            .cursor_move()
-            .on_mouse_down(MouseButton::Left, self.drag());
-
-        if mark > 0.0 {
-            // In colour while the microphone is open, even when nobody speaks.
-            let fill = if self.meter.is_open() { color::ACCENT } else { color::MUTED_FG };
-            shell = shell.child(
-                div().absolute().inset_0().flex().items_center().justify_center().gap(px(3.)).opacity(mark).children(
-                    [4.0, 8.0, 12.0, 8.0, 4.0]
-                        .map(move |height| div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))),
-                ),
-            );
-        }
-        shell.children(self.bar_parts(p, cx)).into_any_element()
+            .children(self.bar_parts(p, cx));
+        shell.child(parts).into_any_element()
     }
 
     /// A question on the left, the settings on the right, and dictation in the
@@ -2801,7 +2480,7 @@ impl Island {
                 .on_hover(cx.listener(move |this, over: &bool, _, cx| this.point(part, *over, cx)))
         };
         let ask = side("ask", ICON_ASK, Part::Ask, cx)
-            .on_click(cx.listener(|this, _, window, cx| this.start_typing(window, cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.open_window(Page::Talk, None, cx)));
         let settings = side("settings", ICON_SETTINGS, Part::Settings, cx)
             .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)));
 
@@ -2922,52 +2601,6 @@ impl Island {
         }
     }
 
-    fn render_typing(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.pill(440.)
-            .child(Self::icon_button("cancel", ICON_X, false, cx.listener(|this, _, _, cx| this.close(cx))))
-            .child(div().flex_1().child(Input::new(&self.input).appearance(false)))
-            .child(self.main_button(32., cx))
-    }
-
-    /// The round button: send what is typed, stop what is running, or speak.
-    fn main_button(&self, size: f32, cx: &mut Context<Self>) -> AnyElement {
-        let typed = !self.input.read(cx).value().trim().is_empty();
-        match self.shown() {
-            Phase::Listening => Self::icon_button_sized(
-                "stop",
-                ICON_STOP,
-                true,
-                size,
-                cx.listener(|this, _, _, cx| this.stop_listening(cx)),
-            )
-            .into_any_element(),
-            Phase::Thinking => Self::icon_button_sized(
-                "stop-answer",
-                ICON_STOP,
-                true,
-                size,
-                cx.listener(|this, _, window, cx| this.stop_answer(window, cx)),
-            )
-            .into_any_element(),
-            _ if typed => Self::icon_button_sized(
-                "send",
-                ICON_SEND,
-                true,
-                size,
-                cx.listener(|this, _, window, cx| this.submit(window, cx)),
-            )
-            .into_any_element(),
-            _ => Self::icon_button_sized(
-                "mic",
-                ICON_MIC,
-                true,
-                size,
-                cx.listener(|this, _, _, cx| this.start_listening(cx)),
-            )
-            .into_any_element(),
-        }
-    }
-
     /// The brand mark in motion: something is being worked on.
     fn live_mark(&self) -> impl IntoElement {
         Self::moving_mark(self.frame as f32 * 0.24)
@@ -3025,440 +2658,6 @@ impl Island {
         }
         StyledText::new(out).with_runs(runs)
     }
-
-    /// A question, as a bubble on the right.
-    fn bubble(question: &str) -> Div {
-        div().flex().justify_end().child(
-            div()
-                .max_w(px(350.))
-                .px(px(13.))
-                .py(px(8.))
-                .rounded(px(12.))
-                .bg(rgba(color::BUBBLE))
-                .text_size(px(13.))
-                .line_height(px(19.))
-                .child(question.to_string()),
-        )
-    }
-
-    pub fn text_button(
-        id: impl Into<ElementId>,
-        label: &'static str,
-        filled: bool,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        let (bg, fg, hover) = if filled {
-            (0xe9e9efff, color::BACKGROUND, 0xffffffff)
-        } else {
-            (color::SECONDARY, color::FOREGROUND, 0xffffff2b)
-        };
-        div()
-            .id(id)
-            .px(px(11.))
-            .h(px(27.))
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(px(8.))
-            .bg(rgba(bg))
-            .text_size(px(12.))
-            .text_color(rgb(fg))
-            .cursor_pointer()
-            .hover(move |s| s.bg(rgba(hover)))
-            .child(label)
-            .on_click(on_click)
-    }
-
-    fn render_reply(&self, i: usize, reply: &Reply) -> AnyElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(div().text_size(px(14.)).line_height(px(22.)).child(answer::view(
-                &format!("bar-{i}"),
-                &reply.text,
-                PANEL_W - 38.,
-            )))
-            .children((!reply.sources.is_empty()).then(|| {
-                div().flex().flex_wrap().gap(px(6.)).children(reply.sources.iter().take(6).enumerate().map(
-                    |(j, source)| {
-                        let url = source.url.clone();
-                        div()
-                            .id(ElementId::Name(format!("src-{i}-{j}").into()))
-                            .max_w(px(210.))
-                            .px(px(9.))
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .gap(px(5.))
-                            .rounded_full()
-                            .bg(rgba(color::RAISED))
-                            .text_size(px(11.))
-                            .text_color(rgb(color::MUTED_FG))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(color::SECONDARY)).text_color(rgb(color::FOREGROUND)))
-                            .child(svg().path(ICON_GLOBE).flex_none().size(px(11.)).text_color(rgb(color::ACCENT)))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(source.title.clone()),
-                            )
-                            .on_click(move |_, _, cx| cx.open_url(&url))
-                    },
-                ))
-            }))
-            .into_any_element()
-    }
-
-    fn reply_buttons(&self, reply: &Reply, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = |id: &'static str, icon: &'static str, label: String, strong: bool| {
-            div()
-                .id(id)
-                .h(px(28.))
-                .px(px(11.))
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .rounded_full()
-                .text_size(px(12.))
-                .cursor_pointer()
-                .when(strong, |s| s.bg(rgba(0x169ad83a)))
-                .when(!strong, |s| s.text_color(rgb(color::MUTED_FG)))
-                .hover(move |s| s.bg(rgba(if strong { 0x169ad85c } else { color::SECONDARY })))
-                .child(svg().path(icon).flex_none().size(px(13.)).text_color(rgb(if strong {
-                    color::ACCENT
-                } else {
-                    color::MUTED_FG
-                })))
-                .child(div().max_w(px(260.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
-        };
-        let (written, copied) = (reply.text.clone(), reply.text.clone());
-        let copy = if self.copied { t!("diagnostic.copied") } else { t!("talk.copy") };
-        div()
-            .flex()
-            .gap(px(4.))
-            .children(self.writes_in().map(|name| {
-                button("hand-over", ICON_PASTE, t!("talk.paste_in", name = name), true)
-                    .on_click(cx.listener(move |this, _, _, cx| this.hand_over(written.clone(), cx)))
-            }))
-            .child(button("copy-reply", ICON_COPY, copy.into(), false).on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
-                this.copied = true;
-                cx.notify();
-            })))
-    }
-
-    fn render_failure(&self, i: usize, failure: &Failure, cx: &mut Context<Self>) -> AnyElement {
-        let last = i + 1 == self.turns.len() && self.pending.is_none();
-        div()
-            .p(px(14.))
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .rounded(px(14.))
-            .bg(rgba(color::RAISED))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(13.))
-                    .child(svg().path(ICON_ALERT).flex_none().size(px(15.)).text_color(rgb(color::WARNING)))
-                    .child(failure.title),
-            )
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .line_height(px(19.))
-                    .text_color(rgb(color::MUTED_FG))
-                    .child(Self::rich(&failure.text, color::MUTED_FG)),
-            )
-            .children(failure.command.map(|command| {
-                div()
-                    .px(px(11.))
-                    .py(px(8.))
-                    .rounded(px(9.))
-                    .bg(rgba(color::WELL))
-                    .font_family(CODE_FONT)
-                    .text_size(px(12.))
-                    .line_height(px(18.))
-                    .child(command)
-            }))
-            .children(last.then(|| {
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .children(failure.command.map(|command| {
-                        Self::text_button(
-                            "copy-command",
-                            if self.copied { t!("answer.copied") } else { t!("answer.copy_command") },
-                            true,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
-                                this.copied = true;
-                                cx.notify();
-                            }),
-                        )
-                    }))
-                    .child(Self::text_button(
-                        "retry",
-                        t!("answer.retry"),
-                        failure.command.is_none(),
-                        cx.listener(|this, _, window, cx| this.retry(window, cx)),
-                    ))
-            }))
-            .into_any_element()
-    }
-
-    /// The floating input: what you say or type on top, controls underneath.
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = div().h(px(34.)).px(px(6.)).flex().items_center().gap(px(10.)).text_size(px(13.));
-        let line = match self.shown() {
-            Phase::Listening => line
-                .child(div().size(px(8.)).flex_none().rounded_full().bg(rgb(color::DESTRUCTIVE)))
-                .child(self.bars(color::FOREGROUND))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_color(rgb(if self.heard.is_empty() { color::MUTED_FG } else { color::FOREGROUND }))
-                        .child(match self.heard.as_str() {
-                            "" if self.meter.live() => t!("bar.listening").to_string(),
-                            "" => t!("bar.starting").to_string(),
-                            heard => heard.to_string(),
-                        }),
-                ),
-            Phase::Thinking => {
-                line.px(px(8.)).text_color(rgb(color::MUTED_FG)).child(Self::kbd("Échap")).child(t!("bar.to_cancel"))
-            }
-            _ => line.px(px(0.)).child(div().flex_1().child(Input::new(&self.input).appearance(false))),
-        };
-        let asking = self.asking();
-        let web = asking.web;
-        let chip = |id: &'static str| {
-            div()
-                .id(id)
-                .px(px(10.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded_full()
-                .border_1()
-                .cursor_pointer()
-                .hover(|s| s.bg(rgba(color::SECONDARY)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        };
-        div()
-            .p(px(8.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .rounded(px(16.))
-            .bg(rgba(color::RAISED))
-            .border_1()
-            .border_color(rgba(color::BORDER))
-            .child(line)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .pl(px(2.))
-                    .text_size(px(11.5))
-                    .child(
-                        chip("model")
-                            .border_color(rgba(color::BORDER))
-                            .when(self.models.is_some(), |s| s.bg(rgba(color::SECONDARY)))
-                            .child(match asking.who {
-                                Some(_) if !asking.model_name().is_empty() => asking.model_name(),
-                                Some(at) => ASSISTANTS[at].name(),
-                                None => t!("assistant.who").to_string(),
-                            })
-                            .child(div().text_color(rgb(color::MUTED_FG)).child(asking.effort_name()))
-                            // It is paid for: never out of sight.
-                            .children((!asking.speed.is_empty()).then(|| {
-                                svg().path(ICON_FAST).flex_none().size(px(12.)).text_color(rgb(color::WARNING))
-                            }))
-                            .child(svg().path(ICON_OPEN).size(px(12.)).text_color(rgb(color::MUTED_FG)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings = None;
-                                this.models = if this.models.is_some() { None } else { Some(None) };
-                                if this.models.is_some() {
-                                    this.look_for_assistants(cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .children(asking.can_search().then(|| {
-                        chip("web")
-                            .border_color(rgba(if asking.web { color::BORDER } else { 0 }))
-                            .text_color(rgb(if asking.web { color::FOREGROUND } else { color::MUTED_FG }))
-                            .child(svg().path(ICON_GLOBE).size(px(12.)).text_color(rgb(if asking.web {
-                                color::ACCENT
-                            } else {
-                                color::MUTED_FG
-                            })))
-                            .child(if asking.web { div().child("Web") } else { div().line_through().child("Web") })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_web(!web);
-                                cx.notify();
-                            }))
-                    }))
-                    .child(div().flex_1())
-                    .child(self.main_button(30., cx)),
-            )
-    }
-
-    fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let turns: Vec<_> = self
-            .turns
-            .iter()
-            .enumerate()
-            .map(|(i, turn)| {
-                let body = match &turn.reply {
-                    Ok(reply) if i + 1 == self.turns.len() && self.pending.is_none() => div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(14.))
-                        .child(self.render_reply(i, reply))
-                        .child(self.reply_buttons(reply, cx))
-                        .into_any_element(),
-                    Ok(reply) => self.render_reply(i, reply),
-                    Err(failure) => self.render_failure(i, failure, cx),
-                };
-                div().flex().flex_col().flex_none().gap(px(14.)).child(Self::bubble(&turn.question)).child(body)
-            })
-            .collect();
-
-        let status = (self.shown() == Phase::Thinking).then(|| {
-            let seconds = journal::seconds(self.asked_at.elapsed());
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(12.))
-                .pb(px(8.))
-                .text_size(px(12.))
-                .text_color(rgb(color::MUTED_FG))
-                .child(self.live_mark())
-                .children(self.pending.is_some().then(|| div().min_w(px(34.)).child(seconds)))
-                .child(div().w(px(1.)).h(px(12.)).bg(rgba(color::BORDER)))
-                .child(self.shimmer(if self.pending.is_some() { t!("bar.answering") } else { t!("bar.transcribing") }))
-        });
-
-        let middle = match &self.settings {
-            Some(settings) => self.render_menu(settings, cx).pb(px(10.)).into_any_element(),
-            None => div()
-                .id("turns")
-                .track_scroll(&self.scroll)
-                .min_h_0()
-                .overflow_y_scroll()
-                .px(px(18.))
-                .pt(px(4.))
-                .pb(px(20.))
-                .flex()
-                .flex_col()
-                .gap(px(22.))
-                .children(turns)
-                .children(self.pending.as_deref().map(|q| Self::bubble(q).flex_none()))
-                .into_any_element(),
-        };
-
-        let measured = self.panel_h.clone();
-        div()
-            .relative()
-            .w(px(PANEL_W))
-            .max_h(px(PANEL_MAX_H))
-            .flex()
-            .flex_col()
-            .rounded(px(PANEL_RADIUS))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(self.tint(color::PANEL_TOP), 0.),
-                linear_color_stop(self.tint(color::PANEL), 1.),
-            ))
-            .child(self.glass(PANEL_RADIUS))
-            .border_1()
-            .border_color(rgba(color::EDGE))
-            .text_color(rgb(color::FOREGROUND))
-            // Tells the window how tall the panel really is.
-            .child(
-                canvas(move |bounds, _, _| measured.set(f32::from(bounds.size.height) + 2.), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(8.))
-                    .pl(px(18.))
-                    .pr(px(10.))
-                    .h(px(44.))
-                    .cursor_move()
-                    .on_mouse_down(MouseButton::Left, self.drag())
-                    .text_size(px(12.))
-                    .text_color(rgb(color::MUTED_FG))
-                    .child(Self::mark(color::MUTED_FG))
-                    .child("Murmure")
-                    .child(div().flex_1())
-                    // While an answer is on its way, it is expected here.
-                    .children((self.phase != Phase::Thinking && self.turns.iter().any(|turn| turn.reply.is_ok())).then(
-                        || {
-                            Self::icon_button_sized(
-                                "to-window",
-                                ICON_WINDOW,
-                                false,
-                                28.,
-                                cx.listener(|this, _, _, cx| {
-                                    let talk = this.talk.clone();
-                                    this.open_window(Page::Talk, Some(talk), cx);
-                                    // It goes on there. Here, the next question starts another one.
-                                    this.close(cx);
-                                }),
-                            )
-                        },
-                    ))
-                    .child(Self::icon_button_sized(
-                        "settings",
-                        ICON_SETTINGS,
-                        false,
-                        28.,
-                        cx.listener(|this, _, _, cx| this.open_settings(cx)),
-                    ))
-                    .child(Self::icon_button_sized(
-                        "close",
-                        ICON_X,
-                        false,
-                        28.,
-                        cx.listener(|this, _, _, cx| this.close(cx)),
-                    )),
-            )
-            .child(middle)
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(10.))
-                    .pb(px(10.))
-                    .children(self.render_notice(cx).map(|notice| div().pb(px(8.)).child(notice)))
-                    .children(status)
-                    .children(self.models.map(|pointed| self.render_models(pointed, cx)))
-                    .child(self.render_composer(cx)),
-            )
-            .with_animation(
-                "panel-in",
-                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                |panel, t| panel.opacity(t).top(px(10. * (1. - t))),
-            )
-    }
 }
 
 impl Render for Island {
@@ -3467,15 +2666,10 @@ impl Render for Island {
         if self.motion.is_some_and(|m| !m.done()) {
             window.request_animation_frame();
         }
-        let content: AnyElement = if self.panel_open() {
-            self.render_panel(cx).into_any_element()
-        } else {
-            match self.shown() {
-                Phase::Idle => self.render_idle(cx),
-                Phase::Listening => self.render_listening(cx).into_any_element(),
-                Phase::Thinking => self.render_thinking(cx).into_any_element(),
-                Phase::Typing => self.render_typing(cx).into_any_element(),
-            }
+        let content: AnyElement = match self.shown() {
+            Phase::Idle => self.render_idle(cx),
+            Phase::Listening => self.render_listening(cx).into_any_element(),
+            Phase::Thinking => self.render_thinking(cx).into_any_element(),
         };
         div()
             .track_focus(&self.focus)
@@ -3484,14 +2678,11 @@ impl Render for Island {
             .flex()
             .flex_col()
             .items_center()
-            .justify_end()
+            .map(|s| if self.edge() == Some(Edge::Top) { s.justify_start() } else { s.justify_end() })
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    if this.leave_settings(window, cx) {
-                        // One step back at a time.
-                    } else if this.pending.is_some() {
-                        this.stop_answer(window, cx);
-                    } else {
+                    // One step back at a time.
+                    if !this.leave_settings(window, cx) {
                         this.cancel(cx);
                     }
                 }

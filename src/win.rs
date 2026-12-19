@@ -8,6 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use gpui_kit::{Background, WindowBackgroundAppearance, linear_color_stop, linear_gradient, rgba};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -16,8 +17,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
-    MonitorFromPoint, MonitorFromWindow, SetWindowRgn,
+    ClientToScreen, CreateRectRgn, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    MONITORINFO, MonitorFromPoint, MonitorFromWindow, SetWindowRgn,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -25,14 +26,16 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, SM_SWAPBUTTON, SPI_GETCLIENTAREAANIMATION, SW_RESTORE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GWL_EXSTYLE, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsZoomed, SM_SWAPBUTTON,
+    SPI_GETCLIENTAREAANIMATION, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::places;
 
+static DRAGGING: AtomicBool = AtomicBool::new(false);
 /// Space between the island and the taskbar at startup, in logical pixels.
 const BOTTOM_MARGIN: f32 = 14.0;
 
@@ -55,6 +58,25 @@ pub fn animates() -> bool {
         )
     };
     asked.is_err() || on.as_bool()
+}
+
+/// What an ordinary window opens on: see-through. Where Windows can, the kind of blur is
+/// chosen once it is open, by `Hwnd::dress`.
+pub fn background() -> WindowBackgroundAppearance {
+    if has_system_backdrop() { WindowBackgroundAppearance::MicaBackdrop } else { WindowBackgroundAppearance::Blurred }
+}
+
+/// The smoked glass of every window, over the desktop that Windows blurs. One piece from
+/// edge to edge, lighter at the top.
+pub fn smoked_glass() -> Background {
+    linear_gradient(180., linear_color_stop(rgba(0x2a2831e8), 0.), linear_color_stop(rgba(0x18171ef0), 1.))
+}
+
+/// An edge of the screen the bar is welded to. Away from the taskbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Edge {
+    Top,
+    Bottom,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -101,6 +123,28 @@ impl Hwnd {
                 size_of_val(&kind) as u32,
             );
         }
+    }
+
+    /// For an ordinary window: dark, and blurred.
+    pub fn dress(self) {
+        // From another thread: the messages it sends would arrive re-entrantly.
+        std::thread::spawn(move || {
+            self.dark_title_bar();
+            if has_system_backdrop() {
+                self.acrylic();
+            }
+        });
+    }
+
+    /// Above the other windows, or among them.
+    pub fn keep_on_top(self, on: bool) {
+        std::thread::spawn(move || {
+            let level = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            // SAFETY: changes the order of our own window, nothing else.
+            unsafe {
+                let _ = SetWindowPos(self.hwnd(), Some(level), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        });
     }
 
     /// The island has the keyboard: the user is writing to the agent.
@@ -190,6 +234,10 @@ impl Hwnd {
         }
     }
 
+    pub fn is_dragged() -> bool {
+        DRAGGING.load(Ordering::SeqCst)
+    }
+
     /// Makes the window follow the mouse until the left button is released.
     /// Call it on left mouse down.
     ///
@@ -197,18 +245,19 @@ impl Hwnd {
     /// (`WM_NCLBUTTONDOWN`): that one runs a modal message loop inside the
     /// call, so inside GPUI's mouse handler, and the first timer to fire there
     /// (the input's blinking cursor) panics on the already borrowed `App`.
-    pub fn start_drag(self) {
-        static DRAGGING: AtomicBool = AtomicBool::new(false);
+    ///
+    /// With an edge, it only slides along it, from one screen to the next.
+    pub fn start_drag(self, edge: Option<Edge>) {
         if DRAGGING.swap(true, Ordering::SeqCst) {
             return;
         }
         std::thread::spawn(move || {
-            self.follow_mouse();
+            self.follow_mouse(edge);
             DRAGGING.store(false, Ordering::SeqCst);
         });
     }
 
-    fn follow_mouse(self) {
+    fn follow_mouse(self, edge: Option<Edge>) {
         let hwnd = self.hwnd();
         let (mut grab, mut window) = (POINT::default(), RECT::default());
         unsafe {
@@ -232,7 +281,10 @@ impl Hwnd {
                     }
                     let scale = self.scale();
                     let x = cursor.x - (hold_x * scale).round() as i32 - (window.right - window.left) / 2;
-                    let y = cursor.y - (hold_y * scale).round() as i32 - (window.bottom - window.top);
+                    let y = match edge {
+                        None => cursor.y - (hold_y * scale).round() as i32 - (window.bottom - window.top),
+                        Some(edge) => self.edge_y(Self::work_area_at(cursor), edge, window.bottom - window.top),
+                    };
                     if SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
                         return;
                     }
@@ -241,14 +293,113 @@ impl Hwnd {
                 std::thread::sleep(Duration::from_millis(4));
             }
             if last != grab {
-                places::change(|places| places.bar = Some(self.anchor(false)));
+                let (x, bottom) = self.anchor(false);
+                places::change(|places| match edge {
+                    None => places.bar = Some((x, bottom)),
+                    // Inside its screen, whatever the edge.
+                    Some(_) => places.island = Some((x, (window.top + window.bottom) / 2)),
+                });
             }
         }
     }
 
     fn work_area(self) -> RECT {
+        // SAFETY: accepts any window.
+        Self::work_area_of(unsafe { MonitorFromWindow(self.hwnd(), MONITOR_DEFAULTTONEAREST) })
+    }
+
+    fn work_area_at(point: POINT) -> RECT {
+        // SAFETY: plain query.
+        Self::work_area_of(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    /// Windows keeps an invisible frame around what is drawn: it goes past the edge.
+    fn edge_y(self, work: RECT, edge: Edge, height: i32) -> i32 {
+        let (mut window, mut client, mut origin) = (RECT::default(), RECT::default(), POINT::default());
+        // SAFETY: plain queries on our own window; on failure the frame counts for nothing.
         unsafe {
+            let _ = GetWindowRect(self.hwnd(), &mut window);
+            let _ = GetClientRect(self.hwnd(), &mut client);
+            let _ = ClientToScreen(self.hwnd(), &mut origin);
+        }
+        match edge {
+            Edge::Top => work.top - (origin.y - window.top),
+            Edge::Bottom => work.bottom - height + (window.bottom - origin.y - client.bottom),
+        }
+    }
+
+    /// Puts the window against that edge, where the user last slid it, else in the
+    /// middle of the main screen. Again when a screen or the taskbar has changed: it
+    /// only moves when it has to.
+    pub fn weld(self, edge: Edge, width: f32, height: f32) {
+        let hwnd = self.hwnd();
+        // SAFETY: plain queries, then moves of our own window.
+        unsafe {
+            let kept = places::read()
+                .island
+                .filter(|(x, y)| !MonitorFromPoint(POINT { x: *x, y: *y }, MONITOR_DEFAULTTONULL).is_invalid());
+            let (x, y) = kept.unwrap_or_else(|| {
+                let main = Self::work_area_at(POINT { x: 0, y: 0 });
+                ((main.left + main.right) / 2, (main.top + main.bottom) / 2)
+            });
+            let work = Self::work_area_at(POINT { x, y });
+            let mut window = RECT::default();
+            let place = |scale: f32| {
+                let (frame_w, frame_h) = self.frame_size();
+                let (w, h) = ((width * scale).round() as i32 + frame_w, (height * scale).round() as i32 + frame_h);
+                let left = (x - w / 2).clamp(work.left, (work.right - w).max(work.left));
+                let top = self.edge_y(work, edge, h);
+                RECT { left, top, right: left + w, bottom: top + h }
+            };
+            // Twice: arriving on another screen may change the scale.
+            for _ in 0..2 {
+                let goal = place(self.scale());
+                if GetWindowRect(hwnd, &mut window).is_ok() && window == goal {
+                    return;
+                }
+                let (w, h) = (goal.right - goal.left, goal.bottom - goal.top);
+                let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), goal.left, goal.top, w, h, flags);
+            }
+        }
+    }
+
+    /// The window in front fills its screen, taskbar included: a film, a game, slides.
+    /// Not the desktop, nor a maximized window when the taskbar hides.
+    pub fn fills_its_screen(self) -> bool {
+        let mut window = RECT::default();
+        let mut class = [0u16; 32];
+        // SAFETY: plain queries; the window may have closed, and they then fail.
+        unsafe {
+            let length = GetClassNameW(self.hwnd(), &mut class).max(0) as usize;
+            let class = String::from_utf16_lossy(&class[..length]);
+            if ["Progman", "WorkerW", "XamlExplorerHostIslandWindow"].contains(&class.as_str())
+                || IsZoomed(self.hwnd()).as_bool()
+                || IsIconic(self.hwnd()).as_bool()
+                || GetWindowRect(self.hwnd(), &mut window).is_err()
+            {
+                return false;
+            }
             let monitor = MonitorFromWindow(self.hwnd(), MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            GetMonitorInfoW(monitor, &mut info).as_bool()
+                && window.left <= info.rcMonitor.left
+                && window.top <= info.rcMonitor.top
+                && window.right >= info.rcMonitor.right
+                && window.bottom >= info.rcMonitor.bottom
+        }
+    }
+
+    pub fn same_screen(self, other: Self) -> bool {
+        // SAFETY: accepts any window.
+        unsafe {
+            MonitorFromWindow(self.hwnd(), MONITOR_DEFAULTTONEAREST)
+                == MonitorFromWindow(other.hwnd(), MONITOR_DEFAULTTONEAREST)
+        }
+    }
+
+    fn work_area_of(monitor: HMONITOR) -> RECT {
+        unsafe {
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
                 info.rcWork
@@ -323,7 +474,7 @@ impl Hwnd {
 
     /// Whether the mouse is over a `width` x `height` logical-pixel rectangle
     /// bottom-centred in the client area (the shape `set_region` uses).
-    pub fn cursor_over(self, width: f32, height: f32) -> bool {
+    pub fn cursor_over(self, width: f32, height: f32, edge: Option<Edge>) -> bool {
         let scale = self.scale();
         unsafe {
             let hwnd = self.hwnd();
@@ -339,8 +490,8 @@ impl Hwnd {
             let w = (width * scale).round() as i32;
             let h = (height * scale).round() as i32;
             let left = origin.x + (client.right - w) / 2;
-            let top = origin.y + client.bottom - h;
-            (left..left + w).contains(&cursor.x) && (top..origin.y + client.bottom).contains(&cursor.y)
+            let top = if edge == Some(Edge::Top) { origin.y } else { origin.y + client.bottom - h };
+            (left..left + w).contains(&cursor.x) && (top..top + h).contains(&cursor.y)
         }
     }
 
@@ -349,7 +500,7 @@ impl Hwnd {
     /// outside it go to the windows behind the island. The window is
     /// see-through anyway, so the rectangle does not need rounded corners
     /// (rounding it clipped the shapes inside).
-    pub fn set_region(self, width: f32, height: f32) {
+    pub fn set_region(self, width: f32, height: f32, edge: Option<Edge>) {
         let scale = self.scale();
         unsafe {
             let hwnd = self.hwnd();
@@ -367,7 +518,11 @@ impl Hwnd {
             let h = (height * scale).round() as i32 + margin;
             let left = ox + (client.right - w) / 2;
             let top = oy + client.bottom - h;
-            let region = CreateRectRgn(left, top, left + w, oy + client.bottom);
+            let region = match edge {
+                _ if width <= 0.0 => CreateRectRgn(0, 0, 0, 0),
+                Some(Edge::Top) => CreateRectRgn(left, oy, left + w, oy + h),
+                _ => CreateRectRgn(left, top, left + w, oy + client.bottom),
+            };
             // The window owns the region from here on.
             let _ = SetWindowRgn(hwnd, Some(region), true);
         }

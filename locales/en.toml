@@ -49,9 +49,7 @@ ask = "Ask a question"
 settings = "Settings"
 starting = "Microphone starting…"
 transcribing = "Transcription"
-question_hint = "Ask a question…"
 listening = "Ask away…"
-to_cancel = "to cancel"
 later = "Later"
 answering = "Preparing your answer"
 
@@ -95,6 +93,7 @@ copy = "Copy diagnostics"
 copied = "Copied"
 
 [drawing]
+title = "Drawing"
 unreadable = "This drawing is malformed. Ask for it again."
 not_opened = "drawing not opened: {error}"
 
@@ -225,9 +224,21 @@ no_app = "no app in the foreground"
 refused = "Windows refused the input"
 
 [picker]
+title = "Select a model"
 search = "Search models"
 nothing = "No model by that name."
-no_effort = "Nothing to set for this model."
+
+[place]
+group = "Bar"
+title = "Where the bar lives"
+top = "Top island"
+top_says = "A tab on the edge of the screen that opens when you point at it. Slide it along the edge."
+bottom = "Bottom island"
+bottom_says = "The same, sitting on the taskbar."
+floating = "Floating"
+floating_says = "A small glass bubble, anywhere on the screen."
+hidden = "Hidden"
+hidden_says = "Nothing on screen. It comes out at the top when you dictate or ask with the keyboard or the mouse."
 
 [privacy]
 app = "Share the name of the active app"
@@ -288,7 +299,7 @@ nothing = "I didn't hear anything."
 
 [speed]
 refused = "Answered at normal speed: fast mode needs credits, to be turned on in your Claude account."
-title = "Speed"
+back = "Back to normal speed"
 normal = "Normal"
 fast = "Fast"
 ultrafast = "Ultrafast"
@@ -323,7 +334,6 @@ elsewhere = "From another app, press"
 and_speak = "and speak."
 hint = "Type your question, or speak"
 on_silence = "Your question goes when you stop talking"
-copy = "Copy"
 paste_in = "Paste into {name}"
 erase_sure = "Delete?"
 keep = "Keep conversations"

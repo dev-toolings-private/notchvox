@@ -11,7 +11,7 @@ Windows app only. The voice server lives in its own private repository, [dev-too
 
 If the connection drops, the recording is sent again in full. If the server is away, the island says so at once. A server whose speech model did not load is refused: its stand-in would make words up.
 
-A question (Ctrl + Alt + M, the microphone button, or the dictation shortcut while writing in the island) takes the same path without cleanup or context, then goes to an assistant. When the server is away it falls back to Windows' online recognizer.
+A question (Ctrl + Alt + M, the microphone button, or the dictation shortcut while the conversation is in front) takes the same path without cleanup or context, then goes to an assistant. When the server is away it falls back to Windows' online recognizer.
 
 ## Who transcribes
 
@@ -50,10 +50,11 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 
 | File | Role |
 |---|---|
-| `island.rs` | the floating bar and its states |
+| `island.rs` | the bar and its states: at rest, open, its menu, listening, transcribing, a message |
 | `tray.rs` | the icon by the clock and its menu |
-| `window.rs`, `chat.rs`, `journal.rs` | the ordinary window (settings, diagnostic); its conversations page; the messages and timings it shows |
+| `window.rs`, `chat.rs`, `journal.rs` | the conversation panel (settings, diagnostic); its conversations page; the messages and timings it shows |
 | `answer.rs` | what an answer looks like: text, code, and drawings |
+| `viewer.rs` | a drawing on its own, in a larger window |
 | `history.rs` | the conversations, in SQLite, and what is being asked right now |
 | `places.rs` | where the bar and the window were left |
 | `voice.rs` | one recording: microphone → provider or server → paste or question |
@@ -73,8 +74,10 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - The microphone closes as soon as a recording ends. While a Bluetooth headset has its microphone on, Windows plays everything in it at phone quality; opening it takes 1 to 3 s (measured on AirPods Pro, at 8 kHz), and what is said meanwhile is lost.
 - A USB microphone has neither problem. `audio::choose` prefers it to a wireless headset, looks again at every recording, and respects a choice made in the bar or in Windows.
 - `make debug` opens the Diagnostic page and keeps the last recording in `%TEMP%\murmure-dernier-son.wav`, to hear what the microphone really sends. Otherwise no sound is written to disk.
-- `history.rs` is the one place that knows a conversation: the bar and the window both ask it. An assistant's own session is kept in memory only; after a restart the last ten exchanges are told again. `secure_delete` is on: what is erased leaves the file. The assistants keep their own copies.
-- The window has the surfaces of the bar's panel (`island::color`): one piece of smoked glass, a raised card, chips, a white button. The thread and the list of models are laid out like T3 Code's (MIT), and the marks in `assets/logos` are its files. `Icons`, in `main.rs`, serves them next to the Lucide icons.
+- `history.rs` is the one place that knows a conversation: the panel only asks it. An assistant's own session is kept in memory only; after a restart the last ten exchanges are told again. `secure_delete` is on: what is erased leaves the file. The assistants keep their own copies.
+- There is one conversation, in one ordinary window that opens small (500 × 620). A question asked from the bar opens it (`Island::heard_question`). Below `WIDE` it is a panel: pin, cross, always on top, history over the page. Above, it has the buttons of Windows and the history beside.
+- `bar` in `config.toml` is `top`, `bottom`, `floating` or `hidden`. An island is welded to its edge after CodeNotch: black, its corners flared into the edge (`welded_outline`), with a window region so that clicks pass around it. `win::fills_its_screen` hides it under a full-screen app on the same screen.
+- The window's surfaces are `island::color`: one piece of smoked glass, a raised card, chips, a white button. The thread is laid out like T3 Code's (MIT); the effort slider and the list of models, like Codex's desktop app. With an OpenAI key the list comes from `/models` (`cloud::openai_models` keeps the names that answer questions); `PROVIDERS` is only used when that fails, and for Mistral and Groq. The marks in `assets/logos` are its files. `Icons`, in `main.rs`, serves them next to the Lucide icons.
 - A drawing is an SVG written by the assistant, following `DRAWINGS` in `agent.rs`. `answer::drawing` refuses any that names something outside itself: the SVG library would open files of this PC, and the assistant may have read a hostile page.
 - The speeds come from the assistants themselves (`codex debug models`); for Claude Code, only Opus 5.5 is offered, the one whose documentation says it works without a terminal. Its answer tells when it was refused (`fast_mode_state`).
 - The window has no microphone of its own: `Island::listen_for_window` lends the bar's, and the words come back through `take_said`. The window must never call the island while the island is updating it: see the `defer` in `open_window`.
