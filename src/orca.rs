@@ -58,6 +58,23 @@ impl Agent {
         }
     }
 
+    /// What Orca writes above its terminal contains its title.
+    pub fn is_titled(&self, shown: &str) -> bool {
+        !self.about.is_empty() && shown.contains(&self.about)
+    }
+
+    #[cfg(test)]
+    pub fn called(title: &str) -> Self {
+        Self {
+            server: None,
+            handle: "t".into(),
+            name: "Claude".into(),
+            project: "site".into(),
+            branch: "main".into(),
+            about: title.into(),
+        }
+    }
+
     /// The same terminal. Agents change their title as they work.
     pub fn is(&self, other: &Self) -> bool {
         self.handle == other.handle && self.server == other.server

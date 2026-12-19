@@ -57,7 +57,8 @@ struct Kept {
     /// The devices that were there. One that has just arrived is a headset put on:
     /// Windows is right to follow it.
     known: Vec<String>,
-    /// Once is enough: after that, whoever insists is right.
+    /// Once is enough for the opening, and once for the closing: after that, whoever
+    /// insists is right.
     restored: bool,
     /// Openings of the microphone that share this: one may start while the last
     /// one is still being watched.
@@ -84,6 +85,14 @@ impl Guard {
         Self(())
     }
 
+    /// The microphone closes: Windows may move the sound once more, even after a short
+    /// recording where it had already been put back.
+    pub fn closing(&self) {
+        if let Some(kept) = &mut *KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            kept.closing();
+        }
+    }
+
     pub fn check(&self, moment: Moment) {
         let Some(now) = current() else { return };
         let there = active();
@@ -97,6 +106,10 @@ impl Guard {
 }
 
 impl Kept {
+    fn closing(&mut self) {
+        self.restored = false;
+    }
+
     /// Follows the user's choices, and tells when Windows' are to be undone.
     fn puts_back(&mut self, moment: Moment, now: Output, there: Vec<String>) -> bool {
         let all_in = |output: &Output, list: &[String]| output.0.iter().flatten().all(|device| list.contains(device));
@@ -238,6 +251,9 @@ mod tests {
         assert!(kept.puts_back(Moment::Switching, output("screen"), list(&all)));
         kept.restored = true;
         assert!(!kept.puts_back(Moment::Switching, output("screen"), list(&all)));
+        // A short recording: Windows moves the sound again as the microphone closes.
+        kept.closing();
+        assert!(kept.puts_back(Moment::Switching, output("screen"), list(&all)));
         // Chosen by the user while the microphone is open: this is what comes back.
         assert!(!kept.puts_back(Moment::Steady, output("speakers"), list(&all)));
         assert!(kept.puts_back(Moment::Switching, output("screen"), list(&all)));

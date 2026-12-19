@@ -44,6 +44,9 @@ pub struct Config {
     pub efforts: BTreeMap<String, String>,
     /// Whether they may search the web.
     pub web: bool,
+    /// Keep the conversations with the assistants on this PC. Else they are gone when
+    /// Murmure quits.
+    pub keep_conversations: bool,
     /// Wait between writing the clipboard and Ctrl+V: Chromium reads it late.
     pub paste_delay_ms: u64,
     /// Wait between Ctrl+V and giving the previous clipboard back. Electron apps
@@ -77,6 +80,7 @@ impl Default for Config {
             models: BTreeMap::new(),
             efforts: BTreeMap::new(),
             web: true,
+            keep_conversations: true,
             paste_delay_ms: 40,
             clipboard_restore_ms: 500,
             context_app: true,

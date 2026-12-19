@@ -12,11 +12,12 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::agent::{self, ASSISTANTS, Asking, Conversation, Reply, SignInRequired, State};
+use crate::agent::{self, ASSISTANTS, Asking, Conversation, Failure, Reply, SignInRequired, State};
 use crate::audio::{self, Kind, Meter, Microphone};
 use crate::glass::Glass;
 use crate::cloud::{Cloud, PROVIDERS};
 use crate::config::{self, Config};
+use crate::history::{self, Exchange};
 use crate::journal;
 use crate::keys;
 use crate::mouse::{self, Mouse};
@@ -26,7 +27,7 @@ use crate::speech::{self, Speech};
 use crate::tray::{Tray, Wish};
 use crate::voice::{self, Mode, Voice};
 use crate::win::Hwnd;
-use crate::window::{self, Page};
+use crate::window::{self, Control, Page};
 use crate::i18n;
 use crate::t;
 
@@ -61,7 +62,7 @@ pub mod color {
 }
 
 const UI_FONT: &str = "Segoe UI Variable Text";
-const CODE_FONT: &str = "Cascadia Mono";
+pub const CODE_FONT: &str = "Cascadia Mono";
 
 /// Answer panel width and tallest height; past it the conversation scrolls.
 const PANEL_W: f32 = 500.0;
@@ -160,12 +161,15 @@ const ICON_SETTINGS: &str = "icons/settings-2.svg";
 const ICON_EDIT: &str = "icons/pencil.svg";
 const ICON_SHOW: &str = "icons/eye.svg";
 const ICON_HIDE: &str = "icons/eye-off.svg";
-const ICON_OPEN: &str = "icons/chevron-down.svg";
-const ICON_X: &str = "icons/x.svg";
+pub const ICON_OPEN: &str = "icons/chevron-down.svg";
+pub const ICON_X: &str = "icons/x.svg";
 const ICON_STOP: &str = "icons/square.svg";
-const ICON_GLOBE: &str = "icons/globe.svg";
-const ICON_SEND: &str = "icons/arrow-up.svg";
-const ICON_ALERT: &str = "icons/circle-alert.svg";
+pub const ICON_GLOBE: &str = "icons/globe.svg";
+pub const ICON_SEND: &str = "icons/arrow-up.svg";
+pub const ICON_ALERT: &str = "icons/circle-alert.svg";
+const ICON_WINDOW: &str = "icons/app-window.svg";
+pub const ICON_COPY: &str = "icons/copy.svg";
+pub const ICON_PASTE: &str = "icons/corner-down-left.svg";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -346,25 +350,22 @@ struct Turn {
     reply: Result<Reply, Failure>,
 }
 
-/// Why a question got no answer, as shown to the user.
-struct Failure {
-    title: &'static str,
-    text: String,
-    /// A command that fixes it, to copy into a terminal.
-    command: Option<&'static str>,
+/// What became of a recording made for the window.
+pub enum Said {
+    /// The words, what they sounded like, and what went wrong on the way.
+    Question(String, Vec<u8>, Option<&'static str>),
+    Problem(String),
 }
 
-impl From<anyhow::Error> for Failure {
-    fn from(err: anyhow::Error) -> Self {
-        match err.downcast_ref::<SignInRequired>() {
-            Some(e) => Self {
-                title: e.title,
-                text: e.help.clone(),
-                command: Some(e.command).filter(|command| !command.is_empty()),
-            },
-            None => Self { title: t!("answer.failed"), text: format!("{err:#}"), command: None },
-        }
-    }
+/// The recording made for the window, while it lasts.
+pub struct Ears {
+    /// The user can speak.
+    pub live: bool,
+    pub level: f32,
+    /// Text heard so far.
+    pub heard: String,
+    /// The user is done; the words are on their way, from this provider.
+    pub transcribing: Option<Option<&'static str>>,
 }
 
 type Shortcut = (Modifiers, Code, &'static [&'static str]);
@@ -387,6 +388,8 @@ pub struct Island {
     over: Option<Part>,
     /// The app the user was last in.
     behind: Option<Hwnd>,
+    /// The last one where one can write, and its name.
+    writes_in: Option<(Hwnd, String)>,
     mouse: Mouse,
     /// The agent of Orca that gets the dictations. `None` for the focused app.
     /// Not kept: terminals close.
@@ -400,11 +403,18 @@ pub struct Island {
     /// The models and efforts are shown above the composer; the line under the mouse.
     models: Option<Option<(usize, usize)>>,
     /// The ordinary window, while it is open.
-    control: Option<AnyWindowHandle>,
+    control: Option<(AnyWindowHandle, WeakEntity<Control>)>,
+    /// The recording is for the window, which shows it in place of the bar.
+    to_window: bool,
+    said: Option<Said>,
+    /// The sound of the question, for its trace.
+    spoken: Vec<f32>,
     /// Masked, and apart from the question: a key must never be sent as one.
     key_input: Entity<InputState>,
     levels: VecDeque<f32>,
     conversation: Conversation,
+    /// Its name in `history`.
+    talk: String,
     /// Bumped when the user closes the panel, so late answers are dropped.
     generation: u64,
     /// When the pending question was asked.
@@ -528,6 +538,7 @@ impl Island {
             settings: None,
             over: None,
             behind: None,
+            writes_in: None,
             mouse: Mouse::new(&config.mouse_button),
             target: None,
             // They were made before the settings told the language.
@@ -536,9 +547,13 @@ impl Island {
             tray,
             models: None,
             control: None,
+            to_window: false,
+            said: None,
+            spoken: Vec::new(),
             key_input,
             levels: VecDeque::from(vec![0.0; BAR_COUNT]),
             conversation: Conversation::default(),
+            talk: history::new_id(),
             generation: 0,
             asked_at: Instant::now(),
             copied: false,
@@ -570,7 +585,14 @@ impl Island {
             island.look_for_agents(cx);
         }
         match std::env::var("MURMURE_DEMO").as_deref() {
-            Ok("window") => island.open_window(Page::Settings, cx),
+            Ok("window") => island.open_window(Page::Settings, None, cx),
+            Ok(demo) if demo.starts_with("talk") => {
+                let talk = window::demo_talks(demo);
+                if demo == "talk-voice" {
+                    (island.to_window, island.phase) = (true, Phase::Listening);
+                }
+                island.open_window(Page::Talk, talk, cx);
+            }
             Ok("diagnostic") => {
                 journal::finished(journal::Dictation {
                     at: journal::now(),
@@ -585,13 +607,13 @@ impl Island {
                     written: "On se voit vendredi à 10 h.".into(),
                     ..Default::default()
                 });
-                island.open_window(Page::Diagnostic, cx);
+                island.open_window(Page::Diagnostic, None, cx);
             }
             _ => {}
         }
         if std::env::var_os("MURMURE_DEBUG").is_some() {
             journal::keep_sound(true);
-            island.open_window(Page::Diagnostic, cx);
+            island.open_window(Page::Diagnostic, None, cx);
         }
         island
     }
@@ -601,6 +623,7 @@ impl Island {
     fn apply_demo(&mut self) {
         let Ok(demo) = std::env::var("MURMURE_DEMO") else { return };
         self.demo = true;
+        history::stay_in_memory();
         match demo.as_str() {
             "hover" | "hover-ask" | "hover-dictate" | "hover-settings" => {
                 self.hovered = true;
@@ -745,7 +768,16 @@ impl Island {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.behind = Hwnd::of_another_app().or(self.behind);
+        if let Some(front) = Hwnd::of_another_app()
+            && self.behind != Some(front)
+        {
+            self.behind = Some(front);
+            self.writes_in = front.app_name().map(|name| (front, name)).or(self.writes_in.take());
+        }
+        // The window was closed while it listened.
+        if self.to_window && !self.demo && self.control.as_ref().is_none_or(|(_, control)| control.upgrade().is_none()) {
+            self.cancel_for_window(cx);
+        }
         if std::mem::take(&mut self.untranslated) {
             self.input.update(cx, |input, cx| input.set_placeholder(t!("bar.question_hint"), window, cx));
             self.key_input.update(cx, |input, cx| input.set_placeholder(t!("key.paste"), window, cx));
@@ -753,8 +785,8 @@ impl Island {
         }
         while let Some(wish) = self.tray.as_ref().and_then(Tray::try_recv) {
             match wish {
-                Wish::Window => self.open_window(Page::Settings, cx),
-                Wish::Diagnostic => self.open_window(Page::Diagnostic, cx),
+                Wish::Window => self.open_window(Page::Talk, None, cx),
+                Wish::Diagnostic => self.open_window(Page::Diagnostic, None, cx),
                 Wish::Quit => {
                     // First: Windows would keep showing the icon of a program that is gone.
                     self.tray = None;
@@ -804,10 +836,10 @@ impl Island {
                     if text.trim().is_empty() {
                         if self.phase == Phase::Thinking && self.pending.is_none() {
                             self.phase = Phase::Idle;
-                            self.notice = Some(Notice::text(t!("speech.nothing")));
+                            self.complain(Notice::text(t!("speech.nothing")));
                         }
                     } else {
-                        self.ask(text, window, cx);
+                        self.heard_question(text, window, cx);
                     }
                 }
                 speech::Event::Error(message) => {
@@ -815,13 +847,14 @@ impl Island {
                     if self.phase == Phase::Listening {
                         self.phase = Phase::Idle;
                     }
-                    self.notice = Some(Notice::text(message));
+                    self.complain(Notice::text(message));
                 }
                 speech::Event::PrivacyRequired => {
                     self.meter.stop();
                     if self.phase == Phase::Listening {
                         self.phase = Phase::Idle;
                     }
+                    self.to_window = false;
                     self.notice = Some(Notice {
                         since: Instant::now(),
                         text: t!("speech.blocked")
@@ -837,12 +870,13 @@ impl Island {
         if self.phase == Phase::Listening && self.mode.is_none() && self.meter.failed() {
             self.speech.send(speech::Command::Stop);
             self.end_voice();
-            self.notice = Some(no_microphone());
+            self.complain(no_microphone());
             cx.notify();
         }
         if self.phase == Phase::Listening {
             self.levels.pop_front();
             self.levels.push_back(self.meter.level());
+            self.spoken.push(self.meter.level());
             self.frame = self.frame.wrapping_add(1);
             cx.notify();
         }
@@ -895,6 +929,11 @@ impl Island {
             Phase::Listening => self.stop_listening(cx),
             Phase::Thinking => {}
             Phase::Idle | Phase::Typing => {
+                if self.window_listens(cx) {
+                    self.listen_for_window(false, cx);
+                    self.pressed = Some(Instant::now());
+                    return;
+                }
                 let to_agent = (self.phase == Phase::Typing || self.panel_open())
                     && self.hwnd.is_some_and(Hwnd::in_front);
                 if dictate && !to_agent {
@@ -916,6 +955,8 @@ impl Island {
         // A tap leaves the hands free: the next one ends it.
         if pressed.elapsed() >= TAP {
             self.stop_listening(cx);
+        } else if self.to_window {
+            self.voice.end_on_silence();
         }
     }
 
@@ -934,26 +975,12 @@ impl Island {
             }
             voice::Event::Question(text) => {
                 self.end_voice();
-                self.ask(text, window, cx);
+                self.heard_question(text, window, cx);
                 return;
             }
             voice::Event::Written { to, sent, shell } => {
                 self.end_voice();
-                // The focused app shows the text itself; an agent may be out of sight.
-                let offers = !sent && (to.is_some() || self.voice.config().send != "voice");
-                let text = match (&to, sent) {
-                    (Some(agent), true) => t!("send.sent_to", name = agent.label()),
-                    (Some(agent), false) => t!("send.written_to", name = agent.label()),
-                    (None, _) if shell => t!("send.written_shell").into(),
-                    (None, _) => t!("send.written").into(),
-                };
-                if to.is_some() || offers {
-                    self.notice = Some(Notice {
-                        since: Instant::now(),
-                        text,
-                        action: offers.then_some(NoticeAction::Send(to)),
-                    });
-                }
+                self.written(to, sent, shell);
             }
             voice::Event::Warning(message) => {
                 self.notice = Some(Notice::text(message));
@@ -962,25 +989,170 @@ impl Island {
             voice::Event::Nothing => {
                 self.end_voice();
                 if !dictation && !self.meter.failed() {
-                    self.notice = Some(Notice::text(t!("speech.nothing")));
+                    self.complain(Notice::text(t!("speech.nothing")));
                 }
             }
             voice::Event::NoMicrophone => {
                 self.end_voice();
-                self.notice = Some(no_microphone());
+                self.complain(no_microphone());
             }
             voice::Event::Error(message) => {
                 self.end_voice();
-                self.notice = Some(Notice::text(message));
+                self.complain(Notice::text(message));
             }
         }
         // What was said before is kept; the user must know the rest is not.
-        if self.notice.is_none() && self.meter.failed() {
-            self.notice = Some(Notice::text(
-                t!("microphone.unplugged_midway"),
-            ));
+        if self.meter.failed() && self.said.is_none() {
+            let text = t!("microphone.unplugged_midway");
+            match &mut self.notice {
+                // What was written may still be sent as it is.
+                Some(notice) if matches!(notice.action, Some(NoticeAction::Send(_))) => notice.text = text.into(),
+                None => self.complain(Notice::text(text)),
+                _ => {}
+            }
         }
         cx.notify();
+    }
+
+    /// The focused app shows the text itself; an agent may be out of sight.
+    fn written(&mut self, to: Option<Agent>, sent: bool, shell: bool) {
+        let offers = !sent && (to.is_some() || self.voice.config().send != "voice");
+        let text = match (&to, sent) {
+            (Some(agent), true) => t!("send.sent_to", name = agent.label()),
+            (Some(agent), false) => t!("send.written_to", name = agent.label()),
+            (None, _) if shell => t!("send.written_shell").into(),
+            (None, _) => t!("send.written").into(),
+        };
+        if to.is_some() || offers {
+            self.notice =
+                Some(Notice { since: Instant::now(), text, action: offers.then_some(NoticeAction::Send(to)) });
+        }
+    }
+
+    /// Where the user is looking: in the window, or above the bar.
+    fn complain(&mut self, notice: Notice) {
+        if std::mem::take(&mut self.to_window) {
+            self.said = Some(Said::Problem(notice.text));
+        } else {
+            self.notice = Some(notice);
+        }
+    }
+
+    fn heard_question(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.to_window) {
+            self.phase = Phase::Idle;
+            let cut = self.meter.failed().then(|| t!("microphone.unplugged_midway"));
+            self.said = Some(Said::Question(text, history::trace(&std::mem::take(&mut self.spoken)), cut));
+            cx.notify();
+        } else {
+            self.ask(text, window, cx);
+            if self.meter.failed() {
+                self.notice = Some(Notice::text(t!("microphone.unplugged_midway")));
+            }
+        }
+    }
+
+    /// What the bar shows: at rest while it listens for the window.
+    fn shown(&self) -> Phase {
+        if self.to_window { Phase::Idle } else { self.phase }
+    }
+
+    /// The window is in front, on a conversation: what is said there belongs to it.
+    fn window_listens(&self, cx: &App) -> bool {
+        self.control.as_ref().and_then(|(_, control)| control.upgrade()).is_some_and(|c| c.read(cx).listens())
+    }
+
+    /// Records a question for the window. With `hands_free`, silence ends it.
+    pub fn listen_for_window(&mut self, hands_free: bool, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Idle | Phase::Typing) {
+            return;
+        }
+        self.start_listening(cx);
+        self.to_window = self.phase == Phase::Listening;
+        self.said = None;
+        self.hovered = false;
+        if hands_free && self.mode.is_some() {
+            self.voice.end_on_silence();
+        }
+    }
+
+    /// The user is done speaking to the window.
+    pub fn stop_for_window(&mut self, cx: &mut Context<Self>) {
+        if self.to_window {
+            self.stop_listening(cx);
+        }
+    }
+
+    pub fn cancel_for_window(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.to_window) {
+            return;
+        }
+        if self.mode.is_none() {
+            self.speech.send(speech::Command::Stop);
+        }
+        self.voice.cancel();
+        self.resume = Phase::Idle;
+        self.end_voice();
+        cx.notify();
+    }
+
+    pub fn ears(&self) -> Option<Ears> {
+        self.to_window.then(|| Ears {
+            live: self.meter.live() || self.demo,
+            level: if self.demo { (self.frame as f32 * 0.9).sin().abs() * (self.frame as f32 * 0.13).sin().abs() } else { self.meter.level() },
+            heard: self.heard.clone(),
+            transcribing: (self.phase == Phase::Thinking).then(|| self.engine()),
+        })
+    }
+
+    /// Silence ends the recording: not when Windows itself listens.
+    pub fn ends_alone(&self) -> bool {
+        self.mode.is_some() && self.pressed.is_none()
+    }
+
+    pub fn take_said(&mut self) -> Option<Said> {
+        self.said.take()
+    }
+
+    /// Where `hand_over` writes: the agent that gets the dictations, else the app the
+    /// user was in.
+    pub fn writes_in(&self) -> Option<String> {
+        if self.demo {
+            return Some("Orca".into());
+        }
+        match &self.target {
+            Some(agent) => Some(agent.label()),
+            None => self.writes_in.as_ref().filter(|(app, _)| app.exists()).map(|(_, name)| name.clone()),
+        }
+    }
+
+    /// Writes an answer where the user works. Nothing is sent.
+    pub fn hand_over(&mut self, text: String, cx: &mut Context<Self>) {
+        let (to, app) = (self.target.clone(), self.writes_in.as_ref().map(|(app, _)| *app));
+        let config = self.voice.config().clone();
+        let agent = to.clone();
+        let writing = cx.background_spawn(async move {
+            if let Some(agent) = &agent {
+                return voice::write(agent, &text, false).map(|()| false);
+            }
+            if let Some(app) = app {
+                app.bring_to_front();
+                // Time for it to take the keyboard.
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            voice::type_in(&text, &config)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = writing.await;
+            let _ = this.update(cx, |island, cx| {
+                match result {
+                    Ok(shell) => island.written(to, false, shell),
+                    Err(err) => island.tell(format!("{err:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The recording is over, whatever came out of it.
@@ -997,7 +1169,7 @@ impl Island {
     /// mouse left.
     fn track_hover(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.hwnd else { return };
-        if self.phase != Phase::Idle || self.panel_open() {
+        if self.shown() != Phase::Idle || self.panel_open() {
             self.leave_ticks = 0;
             return;
         }
@@ -1154,6 +1326,11 @@ impl Island {
         self.remember("web", web);
     }
 
+    pub fn keep_conversations(&mut self, keep: bool) {
+        self.voice.edit(|config| config.keep_conversations = keep);
+        self.remember("keep_conversations", keep);
+    }
+
     pub fn asking(&self) -> Asking {
         Asking::new(self.voice.config(), &agent::found())
     }
@@ -1190,20 +1367,29 @@ impl Island {
     }
 
     /// The ordinary window; brought to the front when it is already there.
-    pub fn open_window(&mut self, page: Page, cx: &mut Context<Self>) {
+    /// On that conversation, or on a new one.
+    pub fn open_window(&mut self, page: Page, talk: Option<String>, cx: &mut Context<Self>) {
         self.settings = None;
         self.look_for_assistants(cx);
-        if let Some(open) = self.control
-            && open.update(cx, |_, window, _| window.activate_window()).is_ok() {
-                return;
-            }
+        if let Some((open, control)) = self.control.clone()
+            && control.upgrade().is_some()
+        {
+            // Later: the window asks the island to stop listening, and it is busy now.
+            cx.defer(move |cx| {
+                let _ = open.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    let _ = control.update(cx, |control, cx| control.go_to(page, talk, window, cx));
+                });
+            });
+            return;
+        }
         let this = cx.weak_entity();
         // Later: its first drawing reads the island, which is busy right now.
         cx.defer(move |cx| {
-            let opening = window::open(this.clone(), page, cx);
+            let opening = window::open(this.clone(), page, talk, cx);
             cx.spawn(async move |cx| {
-                if let Ok((handle, _)) = opening.await {
-                    let _ = this.update(cx, |island, _| island.control = Some(handle));
+                if let Ok((handle, control)) = opening.await {
+                    let _ = this.update(cx, |island, _| island.control = Some((handle, control.downgrade())));
                 }
             })
             .detach();
@@ -1427,7 +1613,7 @@ impl Island {
         if self.panel_open() {
             return (PANEL_W, self.panel_h.get());
         }
-        match self.phase {
+        match self.shown() {
             Phase::Idle if self.settings.is_some() => {
                 (PILL_W + 20.0, self.menu_height() + self.notice_height() + PILL_H + 14.0)
             }
@@ -1469,6 +1655,8 @@ impl Island {
         self.mode = None;
         self.pressed = None;
         self.notice = None;
+        self.to_window = false;
+        self.spoken.clear();
         self.heard.clear();
         self.levels = VecDeque::from(vec![0.0; BAR_COUNT]);
         cx.notify();
@@ -1540,6 +1728,7 @@ impl Island {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let question = self.input.read(cx).value().to_string();
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.spoken.clear();
         self.ask(question, window, cx);
     }
 
@@ -1570,6 +1759,7 @@ impl Island {
         self.leave_ticks = 0;
         self.motion = None;
         self.conversation.clear();
+        self.talk = history::new_id();
         cx.notify();
     }
 
@@ -1608,6 +1798,7 @@ impl Island {
         window.focus(&self.focus, cx);
         let generation = self.generation;
         let mut conversation = self.conversation.clone();
+        let voice = history::trace(&std::mem::take(&mut self.spoken));
         let config = self.voice.config().clone();
         let task = cx.background_spawn(async move {
             let reply = conversation.ask(&question, &config).map_err(Failure::from);
@@ -1620,7 +1811,11 @@ impl Island {
                 if island.generation != generation {
                     return;
                 }
-                if reply.is_ok() {
+                if let Ok(reply) = &reply {
+                    let (question, by) = (question.clone(), conversation.by().to_string());
+                    let exchange = Exchange { question, reply: reply.clone(), by, voice };
+                    let keep = island.voice.config().keep_conversations;
+                    history::add(&island.talk, &exchange, conversation.clone(), keep);
                     island.conversation = conversation;
                 }
                 island.pending = None;
@@ -1717,7 +1912,7 @@ impl Island {
     }
 
     /// The brand mark: five still bars, as on the resting capsule.
-    fn mark(fill: u32) -> impl IntoElement {
+    pub fn mark(fill: u32) -> impl IntoElement {
         div().flex().items_center().gap(px(2.)).children([4.0, 8.0, 12.0, 8.0, 4.0].map(move |height| {
             div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))
         }))
@@ -2042,7 +2237,7 @@ impl Island {
         let Some(settings) = &self.settings else { return 0.0 };
         match settings.menu {
             _ if settings.entering.is_some() => MENU_PAD + MENU_ROW_H + 50.0,
-            Menu::Home => 2.0 * MENU_PAD + (4.0 + f32::from(u8::from(orca::installed()))) * MENU_ROW_H + 9.0,
+            Menu::Home => 2.0 * MENU_PAD + (5.0 + f32::from(u8::from(orca::installed()))) * MENU_ROW_H + 9.0,
             _ => MENU_PAD + MENU_ROW_H + self.menu_choices(settings).len() as f32 * MENU_ROW_H + MENU_SAYS_H,
         }
     }
@@ -2073,10 +2268,15 @@ impl Island {
                 .child(self.menu_line(t!("menu.answers"), answers, asking.who.is_none(), Menu::Answers, cx))
                 .child(div().mx(px(8.)).my(px(4.)).h(px(1.)).bg(rgba(color::BORDER)))
                 .child(
+                    Self::menu_row("conversations")
+                        .child(t!("talk.list"))
+                        .on_click(cx.listener(|this, _, _, cx| this.open_window(Page::Talk, None, cx))),
+                )
+                .child(
                     Self::menu_row("all-settings")
                         .text_color(rgb(color::MUTED_FG))
                         .child(t!("menu.all"))
-                        .on_click(cx.listener(|this, _, _, cx| this.open_window(Page::Settings, cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.open_window(Page::Settings, None, cx))),
                 );
         }
 
@@ -2731,7 +2931,7 @@ impl Island {
     /// The round button: send what is typed, stop what is running, or speak.
     fn main_button(&self, size: f32, cx: &mut Context<Self>) -> AnyElement {
         let typed = !self.input.read(cx).value().trim().is_empty();
-        match self.phase {
+        match self.shown() {
             Phase::Listening => Self::icon_button_sized(
                 "stop",
                 ICON_STOP,
@@ -2769,7 +2969,10 @@ impl Island {
 
     /// The brand mark in motion: something is being worked on.
     fn live_mark(&self) -> impl IntoElement {
-        let t = self.frame as f32 * 0.24;
+        Self::moving_mark(self.frame as f32 * 0.24)
+    }
+
+    pub fn moving_mark(t: f32) -> impl IntoElement {
         div().flex().flex_none().items_center().gap(px(2.)).h(px(14.)).children((0..5).map(move |i| {
             let wave = 0.5 + 0.5 * (t - i as f32 * 0.9).sin();
             div().w(px(2.)).h(px(4. + 9. * wave)).rounded_full().bg(rgb(color::ACCENT))
@@ -2800,7 +3003,7 @@ impl Island {
     }
 
     /// Text in `text_color` where `code` between backticks is shown as a chip.
-    fn rich(text: &str, text_color: u32) -> StyledText {
+    pub fn rich(text: &str, text_color: u32) -> StyledText {
         let parts: Vec<&str> = text.split('`').collect();
         if parts.len() % 2 == 0 {
             return StyledText::new(text.to_string()); // unbalanced: leave as is
@@ -2898,6 +3101,44 @@ impl Island {
             .into_any_element()
     }
 
+    fn reply_buttons(&self, reply: &Reply, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = |id: &'static str, icon: &'static str, label: String, strong: bool| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(11.))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .rounded_full()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .when(strong, |s| s.bg(rgba(0x169ad83a)))
+                .when(!strong, |s| s.text_color(rgb(color::MUTED_FG)))
+                .hover(move |s| s.bg(rgba(if strong { 0x169ad85c } else { color::SECONDARY })))
+                .child(svg().path(icon).flex_none().size(px(13.)).text_color(rgb(if strong {
+                    color::ACCENT
+                } else {
+                    color::MUTED_FG
+                })))
+                .child(div().max_w(px(260.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
+        };
+        let (written, copied) = (reply.text.clone(), reply.text.clone());
+        let copy = if self.copied { t!("diagnostic.copied") } else { t!("talk.copy") };
+        div()
+            .flex()
+            .gap(px(4.))
+            .children(self.writes_in().map(|name| {
+                button("hand-over", ICON_PASTE, t!("talk.paste_in", name = name), true)
+                    .on_click(cx.listener(move |this, _, _, cx| this.hand_over(written.clone(), cx)))
+            }))
+            .child(button("copy-reply", ICON_COPY, copy.into(), false).on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+                this.copied = true;
+                cx.notify();
+            })))
+    }
+
     fn render_failure(&self, i: usize, failure: &Failure, cx: &mut Context<Self>) -> AnyElement {
         let last = i + 1 == self.turns.len() && self.pending.is_none();
         div()
@@ -2963,7 +3204,7 @@ impl Island {
     /// The floating input: what you say or type on top, controls underneath.
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let line = div().h(px(34.)).px(px(6.)).flex().items_center().gap(px(10.)).text_size(px(13.));
-        let line = match self.phase {
+        let line = match self.shown() {
             Phase::Listening => line
                 .child(div().size(px(8.)).flex_none().rounded_full().bg(rgb(color::DESTRUCTIVE)))
                 .child(self.bars(color::FOREGROUND))
@@ -3066,6 +3307,13 @@ impl Island {
             .enumerate()
             .map(|(i, turn)| {
                 let body = match &turn.reply {
+                    Ok(reply) if i + 1 == self.turns.len() && self.pending.is_none() => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(self.render_reply(i, reply))
+                        .child(self.reply_buttons(reply, cx))
+                        .into_any_element(),
                     Ok(reply) => self.render_reply(i, reply),
                     Err(failure) => self.render_failure(i, failure, cx),
                 };
@@ -3073,7 +3321,7 @@ impl Island {
             })
             .collect();
 
-        let status = (self.phase == Phase::Thinking).then(|| {
+        let status = (self.shown() == Phase::Thinking).then(|| {
             let seconds = journal::seconds(self.asked_at.elapsed());
             div()
                 .flex()
@@ -3146,6 +3394,21 @@ impl Island {
                     .child(Self::mark(color::MUTED_FG))
                     .child("Murmure")
                     .child(div().flex_1())
+                    // While an answer is on its way, it is expected here.
+                    .children((self.phase != Phase::Thinking && self.turns.iter().any(|turn| turn.reply.is_ok())).then(|| {
+                        Self::icon_button_sized(
+                            "to-window",
+                            ICON_WINDOW,
+                            false,
+                            28.,
+                            cx.listener(|this, _, _, cx| {
+                                let talk = this.talk.clone();
+                                this.open_window(Page::Talk, Some(talk), cx);
+                                // It goes on there. Here, the next question starts another one.
+                                this.close(cx);
+                            }),
+                        )
+                    }))
                     .child(Self::icon_button_sized(
                         "settings",
                         ICON_SETTINGS,
@@ -3189,7 +3452,7 @@ impl Render for Island {
         let content: AnyElement = if self.panel_open() {
             self.render_panel(cx).into_any_element()
         } else {
-            match self.phase {
+            match self.shown() {
                 Phase::Idle => self.render_idle(cx),
                 Phase::Listening => self.render_listening(cx).into_any_element(),
                 Phase::Thinking => self.render_thinking(cx).into_any_element(),

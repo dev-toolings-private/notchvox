@@ -22,8 +22,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextRange, IUIAutomationValuePattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
+    IUIAutomationTextRange, IUIAutomationTreeWalker, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
 use windows::core::{Interface, PWSTR, Result};
@@ -203,6 +203,70 @@ pub fn screen() -> Option<String> {
         }
         Some(screen)
     }
+}
+
+/// A terminal drawn by xterm.js inside another app: Orca, VS Code, a web page.
+#[derive(Debug, PartialEq)]
+pub struct Embedded {
+    /// What the app calls the field. VS Code names the program in it.
+    pub name: String,
+    /// The title Orca writes above it.
+    pub title: Option<String>,
+}
+
+/// The terminal the user is writing in, when it is a part of another app. Not to be
+/// called from the UI thread.
+pub fn embedded_terminal() -> Option<Embedded> {
+    let _com = Com::init()?;
+    // SAFETY: COM calls on interfaces owned by this thread.
+    unsafe {
+        let uia = automation().ok()?;
+        embedded(&uia.GetFocusedElement().ok()?, &uia.ControlViewWalker().ok()?)
+    }
+}
+
+/// xterm.js gives its field this name everywhere; the rest is how Orca lays it out.
+const FIELD: &str = "xterm-helper-textarea";
+
+fn embedded(field: &IUIAutomationElement, walker: &IUIAutomationTreeWalker) -> Option<Embedded> {
+    let has = |element: &IUIAutomationElement, class: &str| {
+        // SAFETY: plain query on an interface owned by this thread.
+        let classes =
+            unsafe { element.CurrentClassName() }.map(|name| String::from_utf16_lossy(&name)).unwrap_or_default();
+        classes.split(' ').any(|name| name == class)
+    };
+    if !has(field, FIELD) {
+        return None;
+    }
+    // SAFETY: COM calls on interfaces owned by this thread.
+    let title = || unsafe {
+        let mut pane = field.clone();
+        for _ in 0..6 {
+            pane = walker.GetParentElement(&pane).ok()?;
+            if has(&pane, "pane") {
+                break;
+            }
+        }
+        let place = pane.CurrentBoundingRectangle().ok()?;
+        // The terminal may be split: the title of this pane is the closest to its top.
+        let mut closest: Option<(i32, String)> = None;
+        let mut next = walker.GetFirstChildElement(&walker.GetParentElement(&pane).ok()?).ok();
+        while let Some(element) = next {
+            if has(&element, "pane-title-text") {
+                let its = element.CurrentBoundingRectangle().ok()?;
+                let beside = its.left >= place.right || its.right <= place.left;
+                let away = (its.top - place.top).abs();
+                if !beside && closest.as_ref().is_none_or(|(known, _)| away < *known) {
+                    closest = Some((away, String::from_utf16_lossy(&element.CurrentName().ok()?)));
+                }
+            }
+            next = walker.GetNextSiblingElement(&element).ok();
+        }
+        closest.map(|(_, title)| title)
+    };
+    // SAFETY: as above.
+    let name = unsafe { field.CurrentName() }.map(|name| String::from_utf16_lossy(&name)).unwrap_or_default();
+    Some(Embedded { name, title: title() })
 }
 
 type Around = Option<(String, String)>;

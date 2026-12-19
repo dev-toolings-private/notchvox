@@ -29,6 +29,11 @@ const PRE_ROLL: Duration = Duration::from_millis(300);
 /// gone, whatever Windows says: AirPods that drop out only send a burst of
 /// « buffer overrun » errors, then silence.
 const STALLED: Duration = Duration::from_millis(700);
+/// A headset whose link fails goes on sending crumbs: measured on AirPods Pro, all of
+/// the sound for 2.3 s, then 5 % of it for 5 s, and again. Below this share of the
+/// expected sound, over this time, what is said is lost.
+const ENOUGH: f64 = 0.4;
+const STARVED: Duration = Duration::from_millis(800);
 /// Windows may move the sound while a headset changes over to its microphone, and
 /// again when it changes back.
 const SWITCHES: Duration = Duration::from_secs(4);
@@ -175,6 +180,7 @@ impl Meter {
             (out.sink, out.closed) = (None, true);
             out.before.clear();
             drop(out);
+            output.closing();
             // The headset goes back to its music, or comes back after a drop-out.
             let closed = Instant::now();
             while closed.elapsed() < SWITCHES_BACK {
@@ -310,6 +316,8 @@ fn run(opening: &Arc<Opening>, wanted: &str, stay: &AtomicU64, output: &output::
             }
         }
     };
+    let arrived = Arc::new(AtomicU64::new(0));
+    let counted = arrived.clone();
     let pre_roll = (f64::from(rate) * PRE_ROLL.as_secs_f64()) as usize;
     let heard = opening.clone();
     let on_sound = move |samples: &mut dyn Iterator<Item = f32>| {
@@ -319,6 +327,7 @@ fn run(opening: &Arc<Opening>, wanted: &str, stay: &AtomicU64, output: &output::
         if all.iter().any(|s| *s != 0.0) {
             heard.live.store(true, Ordering::Relaxed);
         }
+        counted.fetch_add((all.len() / channels) as u64, Ordering::Relaxed);
         let mut mono: Vec<f32> =
             all.chunks(channels).map(|frame| frame.iter().sum::<f32>() / frame.len() as f32).collect();
         let mut out = heard.out.lock().unwrap();
@@ -366,6 +375,7 @@ fn run(opening: &Arc<Opening>, wanted: &str, stay: &AtomicU64, output: &output::
     let mut idle_since: Option<Instant> = None;
     let opened = Instant::now();
     let mut checked = opened;
+    let mut supply = Supply::default();
     loop {
         thread::sleep(Duration::from_millis(30));
         if checked.elapsed() > Duration::from_millis(300) {
@@ -383,13 +393,38 @@ fn run(opening: &Arc<Opening>, wanted: &str, stay: &AtomicU64, output: &output::
         let idle = out.sink.is_none() && !out.metering;
         if !idle {
             idle_since = None;
+            drop(out);
+            if supply.is_short(Instant::now(), arrived.load(Ordering::Relaxed), rate) {
+                anyhow::bail!(t!("microphone.starved"));
+            }
             continue;
         }
+        supply = Supply::default();
         let idle_for = idle_since.get_or_insert_with(Instant::now).elapsed();
         if out.leave || is_over(idle_for, stay.load(Ordering::Relaxed)) {
             out.closed = true;
             return Ok(());
         }
+    }
+}
+
+/// How much sound arrived lately.
+#[derive(Default)]
+struct Supply(VecDeque<(Instant, u64)>);
+
+impl Supply {
+    fn is_short(&mut self, now: Instant, arrived: u64, rate: u32) -> bool {
+        // A headset takes its time before the first sound.
+        if arrived == 0 {
+            return false;
+        }
+        self.0.push_back((now, arrived));
+        while self.0.get(1).is_some_and(|(at, _)| now - *at >= STARVED) {
+            self.0.pop_front();
+        }
+        let (since, had) = self.0[0];
+        let time = now - since;
+        time >= STARVED && ((arrived - had) as f64) < ENOUGH * time.as_secs_f64() * f64::from(rate)
     }
 }
 
@@ -484,6 +519,25 @@ mod tests {
         assert!(over(0, &Config::default()));
         assert!(!over(14, &config(false, 15)) && over(15, &config(false, 15)));
         assert!(!over(1_000_000, &config(true, 0)));
+    }
+
+    #[test]
+    fn a_headset_that_sends_crumbs_is_noticed() {
+        // As measured: 80 samples every 10 ms for 2.3 s, then one packet out of fifteen.
+        let start = Instant::now();
+        let (mut supply, mut arrived, mut noticed) = (Supply::default(), 0, None);
+        for step in 0..400u64 {
+            let at = step * 10;
+            if at > 900 && (at < 3200 || step % 15 == 0) {
+                arrived += 80;
+            }
+            let short = step % 3 == 0 && supply.is_short(start + Duration::from_millis(at), arrived, 8000);
+            if short && noticed.is_none() {
+                noticed = Some(at);
+            }
+        }
+        let noticed = noticed.unwrap();
+        assert!((3200..3900).contains(&noticed), "{noticed}");
     }
 
     fn microphone(name: &str, kind: Kind, default: bool) -> Microphone {

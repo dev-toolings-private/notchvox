@@ -44,6 +44,9 @@ models = {}
 efforts = {}
 # Whether they may search the web.
 web = true
+# Keep the conversations on this PC, in conversations.db next to this file. false: the
+# new ones are gone when Murmure quits.
+keep_conversations = true
 
 # Delay after writing the clipboard, before Ctrl+V (Chromium / Electron read it late).
 paste_delay_ms = 40

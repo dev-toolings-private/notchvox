@@ -52,7 +52,9 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 |---|---|
 | `island.rs` | the floating bar and its states |
 | `tray.rs` | the icon by the clock and its menu |
-| `window.rs`, `journal.rs` | the ordinary window (settings, diagnostic); the messages and timings it shows |
+| `window.rs`, `chat.rs`, `journal.rs` | the ordinary window (settings, diagnostic); its conversations page; the messages and timings it shows |
+| `history.rs` | the conversations, in SQLite, and what is being asked right now |
+| `places.rs` | where the bar and the window were left |
 | `voice.rs` | one recording: microphone → provider or server → paste or question |
 | `cloud.rs`, `keys.rs` | the cloud providers; their API keys |
 | `audio.rs` | microphone, level meter, resampling |
@@ -70,7 +72,11 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - The microphone closes as soon as a recording ends. While a Bluetooth headset has its microphone on, Windows plays everything in it at phone quality; opening it takes 1 to 3 s (measured on AirPods Pro, at 8 kHz), and what is said meanwhile is lost.
 - A USB microphone has neither problem. `audio::choose` prefers it to a wireless headset, looks again at every recording, and respects a choice made in the bar or in Windows.
 - `make debug` opens the Diagnostic page and keeps the last recording in `%TEMP%\murmure-dernier-son.wav`, to hear what the microphone really sends. Otherwise no sound is written to disk.
-- What was said is shown on the Diagnostic page and kept in memory only. `journal::note` messages must never contain it: they go to the terminal and into « Copier le diagnostic ».
+- `history.rs` is the one place that knows a conversation: the bar and the window both ask it. An assistant's own session is kept in memory only; after a restart the last ten exchanges are told again. `secure_delete` is on: what is erased leaves the file. The assistants keep their own copies.
+- The window has no microphone of its own: `Island::listen_for_window` lends the bar's, and the words come back through `take_said`. The window must never call the island while the island is updating it: see the `defer` in `open_window`.
+- The ordinary window is blurred by Windows itself (`Hwnd::acrylic`, Windows 11 22H2 and later). GPUI's `Blurred` vanishes while the window is being maximized. See `.memory/window-maximize-animation.md`.
+- A terminal inside another app (Orca, VS Code) is recognised by its field, which xterm.js always calls `xterm-helper-textarea`. `orca` does not tell which terminal is in sight, so the title written above the pane is compared with the agents' own. No match means a bare terminal: one line, and no Enter by itself.
+- What was dictated is shown on the Diagnostic page and kept in memory only. `journal::note` messages must never contain it: they go to the terminal and into « Copier le diagnostic ».
 - The bar works on its own window through `Island::in_own_window`, never `update_in`: GPUI attaches an entity to the last window that drew it, and closing the ordinary window used to stop the bar for good.
 - The ordinary window's look follows [Monocode](https://github.com/hardbeat920/monocode)'s native app (MIT), without its code: the desktop blurred by Windows under a dark tint, one ink at several strengths (`ink` in `window.rs`), no system title bar, groups split by hairlines.
 - `build.rs` puts `assets/murmure.ico` into the executable, as icon 1: windows and the icon by the clock both use it. `assets/logo.svg` is the drawing.
@@ -86,8 +92,9 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - `place.rs` knows an agent by the window's title, by the processes below the terminal when it has a single tab, or by the bottom of its screen, read through UI Automation in about 30 ms. That text is never sent, logged nor kept. Tried with Claude Code in Windows Terminal, and with a bare `cmd`.
 - An agent is recognised by its terminal, not by its title, which it changes as it works. Its project comes from Orca (`worktree list`, `project list`): a copy made for a branch has a folder of another name.
 - `Meter::stay` keeps the microphone open between two recordings. Measured on AirPods Pro: 2.9 s to open it, 6 ms to use it again.
-- Windows changes the sound output when a Bluetooth headset leaves and when it comes back (`Microsoft-Windows-Audio/Operational`, event 65). Opening the microphone did not when checked on 2026-12-18, with the AirPods as the output.
-- `output.rs` puts the output back when Windows moves it in the 4 s after the microphone opens or the 8 s after it closes, once. A device that has just arrived is followed instead. Reading is documented, changing goes through `IPolicyConfig`, which is not.
+- Windows changes the sound output when a Bluetooth headset leaves and when it comes back (`Microsoft-Windows-Audio/Operational`, event 65). Closing the microphone of the AirPods does too: the sound goes to the screen 60 ms later (measured on 2026-12-19).
+- `output.rs` puts the output back when Windows moves it in the 4 s after the microphone opens, once, and in the 8 s after it closes, once. A device that has just arrived is followed instead. Reading is documented, changing goes through `IPolicyConfig`, which is not.
+- A failing Bluetooth link sends crumbs instead of stopping: on 2026-12-19, AirPods Pro through a Barrot USB adapter gave 2.3 s of sound, then about 5 % of it for 5 s, and again. Same with cpal, with WASAPI directly, at 16 kHz and as a communications stream: it is below this program. `Supply` notices it within a second, ends the recording and tells the user. Reopening works but leaves a hole of 1.7 s. Reconnecting the AirPods cured it: all of the sound for 20 s, with the same adapter, port and driver.
 - Enter after a paste waits for `clipboard_restore_ms`: it must not overtake the text.
 - A lock file keeps a second copy from starting: both would paste.
 - `SendInput` cannot type into a window running as administrator. Windows does not report it: nothing is pasted there.

@@ -225,6 +225,9 @@ fn session(
     let pressed = Instant::now();
     // The focused app says nothing about a text that goes elsewhere.
     let context = (mode == Mode::Dictation && by.to.is_none()).then(|| context::begin(config));
+    if context.is_some() {
+        thread::spawn(place::prepare);
+    }
     // With our server, say at once that it is away, before the user speaks.
     let mut link = if by.cloud.is_none() { Some(Link::open(&config.server_url, mode)?) } else { None };
     let mut pcm: Vec<i16> = Vec::new();
@@ -341,12 +344,10 @@ fn session(
             log.paste = start.elapsed();
         }
         None => {
-            shell = place::in_front() == Place::Shell;
-            // What was dictated must not become a command by itself, nor by halves.
+            shell = type_in(&text, config)?;
+            // What was dictated must not become a command by itself.
             sent &= asked || !shell;
-            let text = if shell { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { text };
             if !text.is_empty() {
-                paste::paste(&text, config).context(t!("paste.in_clipboard"))?;
                 // Giving the clipboard back comes after: the text is already there.
                 log.paste = start.elapsed().saturating_sub(Duration::from_millis(config.clipboard_restore_ms));
             }
@@ -358,8 +359,19 @@ fn session(
     Ok(Event::Written { to: by.to.cloned(), sent, shell })
 }
 
+/// Writes where the user is writing. `true` when that is a bare terminal: there the
+/// text stays on one line, or it would run by halves.
+pub fn type_in(text: &str, config: &Config) -> anyhow::Result<bool> {
+    let shell = place::in_front(config.send == "direct") == Place::Shell;
+    let text = if shell { text.split_whitespace().collect::<Vec<_>>().join(" ") } else { text.to_string() };
+    if !text.is_empty() {
+        paste::paste(&text, config).context(t!("paste.in_clipboard"))?;
+    }
+    Ok(shell)
+}
+
 /// An empty text is « envoie » said alone: what is already there leaves.
-fn write(agent: &Agent, text: &str, send: bool) -> anyhow::Result<()> {
+pub fn write(agent: &Agent, text: &str, send: bool) -> anyhow::Result<()> {
     if text.is_empty() {
         return orca::send(agent);
     }

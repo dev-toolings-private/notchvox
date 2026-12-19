@@ -10,7 +10,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
 
-use crate::context;
+use crate::context::{self, Embedded};
+use crate::orca::{self, Agent};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
@@ -36,20 +37,55 @@ const TERMINALS: [&str; 10] = [
 ];
 const AGENTS: [&str; 4] = ["claude", "codex", "grok", "opencode"];
 
-/// The window in front, right now.
-pub fn in_front() -> Place {
+/// Asks Orca about its agents while the user speaks, when that is where the text goes:
+/// its answer takes a second.
+pub fn prepare() {
+    if orca_in_front() {
+        orca::look();
+    }
+}
+
+fn orca_in_front() -> bool {
+    let (_, process) = front();
+    processes().iter().any(|p| p.id == process && p.name == "orca")
+}
+
+fn front() -> (HWND, u32) {
     // SAFETY: both calls accept any window, even one that has just closed.
-    let (window, process) = unsafe {
+    unsafe {
         let window = GetForegroundWindow();
         let mut process = 0;
         GetWindowThreadProcessId(window, Some(&mut process));
         (window, process)
-    };
+    }
+}
+
+/// The window in front, right now. With `sure`, takes a second more rather than
+/// miss an agent of Orca that has just changed its title.
+pub fn in_front(sure: bool) -> Place {
+    let (window, process) = front();
     match place(&processes(), process, &title(window)) {
+        Place::App => match context::embedded_terminal() {
+            Some(terminal) if holds_an_agent(&terminal, &orca::found()) => Place::Agent,
+            Some(terminal) if sure && orca_in_front() => {
+                orca::look();
+                let terminal = context::embedded_terminal().unwrap_or(terminal);
+                if holds_an_agent(&terminal, &orca::found()) { Place::Agent } else { Place::Shell }
+            }
+            Some(_) => Place::Shell,
+            None => Place::App,
+        },
         // Neither sees an agent in another tab, nor one at the other end of SSH.
         Place::Shell if context::screen().is_some_and(|screen| shows_an_agent(&screen)) => Place::Agent,
         place => place,
     }
+}
+
+/// A terminal inside another app. Orca writes the title of the agent above it, VS Code
+/// the name of the program. The title of the window says nothing: it may be a file's.
+fn holds_an_agent(terminal: &Embedded, agents: &[Agent]) -> bool {
+    let title = terminal.title.as_deref().unwrap_or_default();
+    names_an_agent(&terminal.name) || names_an_agent(title) || agents.iter().any(|agent| agent.is_titled(title))
 }
 
 struct Process {
@@ -160,6 +196,20 @@ mod tests {
         let tabs = [&agent[..], &[(5, 1, "cmd")]].concat();
         assert_eq!(place(&all(&tabs), 1, "cmd"), Place::Shell);
         assert_eq!(place(&all(&tabs), 1, "✳ Corrige la pagination"), Place::Agent);
+    }
+
+    #[test]
+    fn a_terminal_inside_orca_or_vs_code() {
+        let terminal = |name: &str, title: Option<&str>| Embedded { name: name.into(), title: title.map(String::from) };
+        let agents = [Agent::called("Corrige la pagination"), Agent::called("")];
+        let orca = |title| holds_an_agent(&terminal("Saisie du terminal", title), &agents);
+        assert!(orca(Some("Modifier le titre du volet : Corrige la pagination")));
+        assert!(orca(Some("Modifier le titre du volet : Claude Code")));
+        // An agent without a title must not make one of every terminal.
+        assert!(!orca(Some("Modifier le titre du volet : Terminal 1")) && !orca(None));
+
+        assert!(holds_an_agent(&terminal("Terminal 2, claude", None), &[]));
+        assert!(!holds_an_agent(&terminal("Terminal 1, powershell", None), &[]));
     }
 
     #[test]

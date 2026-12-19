@@ -67,10 +67,15 @@ S'il est allumé, il prend aussi le relais quand le fournisseur ne répond pas o
 
 ## La fenêtre Murmure
 
-Clique sur l'icône de Murmure près de l'horloge, ou sur « Tous les réglages » dans le menu de la barre. Un clic droit sur l'icône propose aussi le diagnostic et de quitter Murmure. Elle a deux pages :
+Clique sur l'icône de Murmure près de l'horloge, ou sur « Conversations » dans le menu de la barre. Un clic droit sur l'icône propose aussi le diagnostic et de quitter Murmure. Elle a trois pages :
 
+- **Conversations** : tes questions et leurs réponses, celles de la barre comprises. Écris ta question (Maj + Entrée va à la ligne) ou clique sur « Parler » : elle part quand tu te tais. « Coller dans… » écrit la réponse dans l'app où tu étais, ou chez l'agent choisi dans « Écrire dans », sans l'envoyer.
 - **Réglages** : le micro et son test, la transcription et les clés, la vie privée, les raccourcis, la langue de l'app (français ou anglais, celle de Windows au départ), les fichiers.
 - **Diagnostic** : où est passé le temps de la dernière dictée, ce qui a été entendu et écrit, et le journal. « Copier le diagnostic » n'emporte jamais ce que tu as dit. Tout est oublié à la fermeture de Murmure.
+
+Rétrécis la fenêtre pour la garder à côté d'Orca : la liste se range derrière le bouton en haut à gauche. La fenêtre et la barre reviennent là où tu les as laissées.
+
+Dans la barre, l'icône de fenêtre en haut d'une réponse continue la conversation en grand.
 
 `make debug` lance Murmure avec la page Diagnostic ouverte et garde le dernier enregistrement, pour l'écouter.
 
@@ -99,6 +104,10 @@ Si Windows change la sortie audio au moment où le micro s'ouvre ou se ferme, Mu
 | Nom de l'app active | le fournisseur | ta machine |
 | Titre de la fenêtre et texte autour du curseur | jamais envoyés | ta machine |
 | Questions (le texte, et le début de la conversation si tu changes d'assistant) | celui qui répond : il peut chercher sur le web, mais ne voit ni tes fichiers ni tes commandes | pareil, ou ta machine si c'est ton serveur qui répond |
+
+Les conversations sont gardées sur ce PC, dans `%APPDATA%\murmure\conversations.db` (SQLite, non chiffré). **Réglages → Vie privée** permet de ne plus garder les nouvelles ou de tout effacer ; la corbeille de la liste en efface une. Les dictées ne sont jamais gardées.
+
+L'assistant garde aussi sa propre copie, que Murmure n'efface pas : Claude Code, Codex, Grok et OpenCode dans leur dossier sur ce PC, et chaque fournisseur selon ses règles.
 
 Un enregistrement où personne ne parle n'est envoyé nulle part. Sans clé ni serveur, la voix des questions passe par la reconnaissance en ligne de Windows.
 

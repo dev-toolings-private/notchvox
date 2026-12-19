@@ -5,6 +5,8 @@
 
 use std::sync::RwLock;
 
+use serde::{Deserialize, Serialize};
+
 use crate::cloud::{self, Cloud, PROVIDERS};
 use crate::config::Config;
 use crate::i18n;
@@ -227,6 +229,12 @@ impl Asking {
         self.known().map_or(self.model.clone(), |m| m.name.clone())
     }
 
+    /// The model, or who has it when it has no name. Empty for nobody.
+    pub fn name(&self) -> String {
+        let model = self.model_name();
+        if model.is_empty() { self.who.map_or(String::new(), |at| ASSISTANTS[at].name()) } else { model }
+    }
+
     pub fn effort_name(&self) -> &'static str {
         EFFORTS.iter().find(|e| e.id == self.effort).map_or("", Effort::name)
     }
@@ -255,7 +263,29 @@ impl std::fmt::Display for SignInRequired {
 
 impl std::error::Error for SignInRequired {}
 
-#[derive(Clone, Debug, PartialEq)]
+/// Why a question got no answer, as shown to the user.
+#[derive(Clone)]
+pub struct Failure {
+    pub title: &'static str,
+    pub text: String,
+    /// A command that fixes it, to copy into a terminal.
+    pub command: Option<&'static str>,
+}
+
+impl From<anyhow::Error> for Failure {
+    fn from(err: anyhow::Error) -> Self {
+        match err.downcast_ref::<SignInRequired>() {
+            Some(e) => Self {
+                title: e.title,
+                text: e.help.clone(),
+                command: Some(e.command).filter(|command| !command.is_empty()),
+            },
+            None => Self { title: t!("answer.failed"), text: format!("{err:#}"), command: None },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Source {
     pub title: String,
     pub url: String,
@@ -273,6 +303,8 @@ pub struct Conversation {
     turns: Vec<(String, String)>,
     /// The assistant that has it all, and its own name for this conversation.
     session: Option<(usize, String)>,
+    /// The model of the last answer.
+    by: String,
 }
 
 /// Past exchanges told again to whoever does not keep them.
@@ -281,6 +313,15 @@ const MEMORY: usize = 10;
 const SERVER_MEMORY: usize = 4;
 
 impl Conversation {
+    /// One that took place before.
+    pub fn of(turns: Vec<(String, String)>) -> Self {
+        Self { turns, ..Self::default() }
+    }
+
+    pub fn by(&self) -> &str {
+        &self.by
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -355,6 +396,7 @@ impl Conversation {
         }
         self.turns.push((question.to_string(), reply.text.clone()));
         self.session = session.map(|id| (who, id));
+        self.by = asking.name();
         Ok(reply)
     }
 }
@@ -396,6 +438,7 @@ fn system_prompt(web: bool, can_search: bool) -> String {
         "Tu es Murmure, un assistant vocal qui vit dans une petite barre flottante sur le bureau Windows. \
          L'utilisateur te parle à voix haute : sa question peut contenir des fautes de transcription, \
          devine l'intention. Réponds dans la langue de la question, en texte brut sans Markdown, \
+         sauf le code et les commandes, entre accents graves, \
          en 2 à 5 phrases courtes, l'information utile d'abord. {search} \
          L'utilisateur active ou coupe cette recherche quand il veut, même en pleine conversation : ce que tu \
          en as dit avant était juste, ne t'en excuse pas et n'en parle pas. Nous sommes le {}.",

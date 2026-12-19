@@ -1,5 +1,6 @@
-//! Murmure's ordinary window: every setting, and a Diagnostic page that follows
-//! the last dictation step by step. The island keeps the state; this shows it.
+//! Murmure's ordinary window: the conversations (`chat.rs`), every setting, and a
+//! Diagnostic page that follows the last dictation step by step. The island keeps
+//! the state; this shows it.
 //!
 //! The look follows Monocode's native app (MIT, github.com/hardbeat920/monocode):
 //! - Windows blurs the desktop behind the window, each area tints it more or less;
@@ -22,15 +23,26 @@ use crate::i18n::{self, LANGUAGES};
 use crate::island::{Action, Aside, Choice, Island, Settings, color};
 use crate::journal::{self, Dictation, seconds};
 use crate::t;
-use crate::win::Hwnd;
+use crate::win::{self, Hwnd};
+use crate::{history, places};
 
-const SIZE: (f32, f32) = (820.0, 680.0);
-const SIDE_W: f32 = 196.0;
+// Next to this file, not in a folder of its own.
+#[path = "chat.rs"]
+mod chat;
+use chat::Chat;
+pub use chat::demo_talks;
+
+const SIZE: (f32, f32) = (1200.0, 768.0);
+/// Narrow enough to sit beside another app.
+const MIN_SIZE: (f32, f32) = (380.0, 420.0);
+const SIDE_W: f32 = 248.0;
+/// Narrower than this, the side hides behind a button.
+const WIDE: f32 = 760.0;
+/// A line of settings longer than this is hard to follow.
+const PAGE_W: f32 = 760.0;
 const TITLE_H: f32 = 40.0;
 /// More choices than this do not fit side by side: they unfold from a button.
 const FEW: usize = 6;
-/// Width of the time bar.
-const BAR_W: f32 = 520.0;
 
 /// Tints over the blurred desktop (RGBA). The side lets more of it through than
 /// the page, which is there to be read.
@@ -51,6 +63,7 @@ const LEVELS: usize = 32;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
+    Talk,
     Settings,
     Diagnostic,
 }
@@ -58,24 +71,47 @@ pub enum Page {
 pub fn open(
     island: WeakEntity<Island>,
     page: Page,
+    talk: Option<String>,
     cx: &mut App,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Control>)>> {
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(None, size(px(SIZE.0), px(SIZE.1)), cx)),
-        window_min_size: Some(size(px(SIZE.0), px(420.))),
+        window_bounds: Some(bounds(cx)),
+        window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         titlebar: Some(TitlebarOptions {
             title: Some("Murmure".into()),
             // Ours: see `title_bar`.
             appears_transparent: true,
             ..Default::default()
         }),
-        window_background: WindowBackgroundAppearance::Blurred,
+        window_background: if win::has_system_backdrop() {
+            // See-through, and the kind of blur is chosen once it is open: `Hwnd::acrylic`.
+            WindowBackgroundAppearance::MicaBackdrop
+        } else {
+            WindowBackgroundAppearance::Blurred
+        },
         // A demo is looked at by a script: it must not take the keyboard from someone typing.
         focus: std::env::var_os("MURMURE_DEMO").is_none(),
         app_id: Some("murmure".into()),
         ..Default::default()
     };
-    gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Control::new(island, page, window, cx)))
+    gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Control::new(island, page, talk, window, cx)))
+}
+
+/// Where it was left, unless its screen is gone. Else in the middle.
+fn bounds(cx: &App) -> WindowBounds {
+    let narrow = std::env::var("MURMURE_DEMO").is_ok_and(|demo| demo.ends_with("-narrow"));
+    let wanted = if narrow { (430.0, 840.0) } else { SIZE };
+    if let Some([x, y, w, h]) = places::read().window {
+        let bounds = Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) };
+        // Enough of its top to take hold of it.
+        let handle = bounds.origin + point(bounds.size.width / 2., px(TITLE_H / 2.));
+        if cx.displays().iter().any(|display| display.bounds().contains(&handle)) {
+            return WindowBounds::Windowed(bounds);
+        }
+    }
+    let room = cx.primary_display().map_or(size(px(SIZE.0), px(SIZE.1)), |display| display.visible_bounds().size);
+    let fits = size(px(wanted.0).min(room.width * 0.94), px(wanted.1).min(room.height * 0.94));
+    WindowBounds::centered(None, fits, cx)
 }
 
 pub struct Control {
@@ -90,13 +126,34 @@ pub struct Control {
     /// The long list of models is unfolded.
     models_open: bool,
     ticks: u32,
+    chat: Chat,
+    /// The side is shown over the page, when the window is narrow.
+    list_open: bool,
+    /// « Tout effacer » was clicked once.
+    erasing_all: bool,
+    /// It has the keyboard.
+    active: bool,
+    /// Its place, and the one that was kept.
+    place: [f32; 4],
+    kept: [f32; 4],
 }
 
 impl Control {
-    fn new(island: WeakEntity<Island>, page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        island: WeakEntity<Island>,
+        page: Page,
+        talk: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if let Some(hwnd) = Hwnd::from_window(window) {
             // From another thread: the messages it sends would arrive re-entrantly.
-            std::thread::spawn(move || hwnd.dark_title_bar());
+            std::thread::spawn(move || {
+                hwnd.dark_title_bar();
+                if win::has_system_backdrop() {
+                    hwnd.acrylic();
+                }
+            });
         }
         let key_input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(t!("key.paste")));
         cx.subscribe_in(&key_input, window, |this, _, event: &InputEvent, window, cx| {
@@ -105,16 +162,17 @@ impl Control {
             }
         })
         .detach();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(50)).await;
-                if this.update(cx, |control, cx| control.tick(cx)).is_err() {
+                if this.update_in(cx, |control, window, cx| control.tick(window, cx)).is_err() {
                     break;
                 }
             }
         })
         .detach();
-        Self {
+        let chat = Chat::new(talk, window, cx);
+        let control = Self {
             island,
             page,
             settings: Settings::new(vec![], [false; PROVIDERS.len()]),
@@ -124,10 +182,53 @@ impl Control {
             copied: false,
             models_open: false,
             ticks: 0,
+            chat,
+            list_open: false,
+            erasing_all: false,
+            active: false,
+            place: [0.0; 4],
+            kept: [0.0; 4],
+        };
+        if page == Page::Talk {
+            control.focus_question(window, cx);
+        }
+        control
+    }
+
+    /// Shows that page, of a window that was already open.
+    pub fn go_to(&mut self, page: Page, talk: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        match page {
+            // A conversation in progress stays, unless another one is named.
+            Page::Talk if talk.is_some() || self.page != Page::Talk => {
+                let talk = talk.unwrap_or_else(|| self.chat.talk().to_string());
+                self.show_talk(Some(talk), window, cx);
+            }
+            Page::Talk => self.focus_question(window, cx),
+            page => self.show(page, cx),
         }
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    /// What is said while it is in front is for the conversation.
+    pub fn listens(&self) -> bool {
+        self.active && self.page == Page::Talk
+    }
+
+    /// Remembers where the user leaves it, once it has stopped moving.
+    fn keep_place(&mut self, window: &Window) {
+        let WindowBounds::Windowed(bounds) = window.window_bounds() else { return };
+        let (at, size) = (bounds.origin, bounds.size);
+        let place = [at.x, at.y, size.width, size.height].map(f32::from);
+        if self.kept == [0.0; 4] {
+            self.kept = place;
+        }
+        if place == self.place && place != self.kept {
+            self.kept = place;
+            std::thread::spawn(move || places::change(|places| places.window = Some(place)));
+        }
+        self.place = place;
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Microphones come and go: look again every 2 seconds.
         if self.ticks.is_multiple_of(40) {
             let read = cx.background_spawn(async { Settings::read() });
@@ -141,6 +242,11 @@ impl Control {
             .detach();
         }
         self.ticks = self.ticks.wrapping_add(1);
+        self.active = window.is_window_active();
+        if self.ticks.is_multiple_of(10) {
+            self.keep_place(window);
+        }
+        let moved = self.follow_talk(window, cx);
         if let Some(test) = &self.test {
             self.levels.pop_front();
             self.levels.push_back(test.level());
@@ -149,13 +255,14 @@ impl Control {
                 self.settings.message = Some(t!("test.mute").into());
             }
             cx.notify();
-        } else if self.ticks.is_multiple_of(10) {
+        } else if moved || self.ticks.is_multiple_of(10) {
             cx.notify();
         }
     }
 
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        (self.list_open, self.erasing_all) = (false, false);
         self.stop_test();
         cx.notify();
     }
@@ -210,6 +317,7 @@ impl Control {
     /// The fields keep their hint, and the lists of models their sentences.
     fn translate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.key_input.update(cx, |input, cx| input.set_placeholder(t!("key.paste"), window, cx));
+        self.chat.translate(window, cx);
         let _ = self.island.update(cx, |island, cx| island.look_for_assistants(cx));
     }
 
@@ -333,7 +441,7 @@ impl Control {
     }
 
     /// Across the page: the place to drag the window by, and Windows' buttons.
-    fn title_bar(&self, window: &Window) -> impl IntoElement {
+    fn title_bar(&self, wide: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let button = |id: &'static str, icon: &'static str, area: WindowControlArea| {
             let close = area == WindowControlArea::Close;
             div()
@@ -354,15 +462,46 @@ impl Control {
             .h(px(TITLE_H))
             .flex_none()
             .flex()
-            .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .children((!wide).then(|| {
+                div().h_full().pl(px(8.)).flex().flex_none().items_center().child(
+                    div()
+                        .id("list")
+                        .size(px(30.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(ink(HOVER)))
+                        .child(svg().path("icons/panel-left.svg").size(px(16.)).text_color(ink(0.7)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.list_open = !this.list_open;
+                            cx.notify();
+                        })),
+                )
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .pl(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .children((!wide).then(|| Self::logo(18.)))
+                    .children((!wide).then_some("Murmure"))
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .child(button("minimize", "icons/window-minimize.svg", WindowControlArea::Min))
             .child(button("maximize", middle, WindowControlArea::Max))
             .child(button("close", "icons/window-close.svg", WindowControlArea::Close))
     }
 
-    fn side(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn side(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+        let talks = self.talk_list(cx);
         let item = |name: &'static str, icon: &'static str, page: Page| {
-            let here = self.page == page;
+            let here = self.page == page && (page != Page::Talk || self.chat.is_new());
             div()
                 .id(name)
                 .h(px(32.))
@@ -370,15 +509,18 @@ impl Control {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .rounded(px(7.))
+                .rounded(px(8.))
+                .flex_none()
                 .cursor_pointer()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ink(if here { 1. } else { 0.6 }))
+                .text_color(ink(if here { 1. } else { 0.72 }))
                 .when(here, |s| s.bg(ink(EDGE)))
                 .when(!here, |s| s.hover(|s| s.bg(ink(HOVER))))
                 .child(svg().path(icon).flex_none().size(px(15.)).text_color(ink(if here { 0.9 } else { DETAIL })))
                 .child(name)
-                .on_click(cx.listener(move |this, _, _, cx| this.show(page, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| match page {
+                    Page::Talk => this.show_talk(None, window, cx),
+                    page => this.show(page, cx),
+                }))
         };
         let brand = div()
             .h(px(TITLE_H))
@@ -396,14 +538,18 @@ impl Control {
             .flex_none()
             .h_full()
             .px(px(10.))
+            .pb(px(10.))
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .bg(rgba(SIDE))
+            // Over the page, nothing may show through.
+            .bg(if wide { rgba(SIDE) } else { rgb(0x1c1c21) })
             .border_r_1()
             .border_color(ink(HAIRLINE))
-            .child(brand)
-            .child(div().h(px(8.)))
+            .children(wide.then_some(brand))
+            .child(div().h(px(6.)).flex_none())
+            .child(item(t!("talk.new"), "icons/square-pen.svg", Page::Talk))
+            .child(talks)
+            .child(div().h(px(8.)).flex_none())
             .child(item(t!("bar.settings"), "icons/settings-2.svg", Page::Settings))
             .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic))
     }
@@ -520,17 +666,10 @@ impl Control {
 
     fn settings_page(&self, cx: &mut Context<Self>) -> Div {
         let Some(island) = self.island.upgrade() else { return div() };
-        let (choices, shortcuts, context, asking, assistants, models) = {
+        let (choices, shortcuts, context) = {
             let island = island.read(cx);
             let config = island.voice().config();
-            (
-                island.choices(&self.settings),
-                island.shortcuts(),
-                (config.context_app, config.context_text),
-                island.asking(),
-                island.assistant_choices(),
-                island.model_choices(),
-            )
+            (island.choices(&self.settings), island.shortcuts(), (config.context_app, config.context_text))
         };
         let [microphones, providers] = choices;
         let rows = |column, list: Vec<Choice>, cx: &mut Context<Self>| {
@@ -625,16 +764,10 @@ impl Control {
             providers.push(Self::line().pl(px(42.)).child(message).into_any_element());
         }
 
+        let asking = island.read(cx).asking();
         let web = asking.web;
         let this = cx.weak_entity();
-        let mut questions = vec![self.segments(t!("window.who"), assistants, Self::missing(), cx)];
-        for (at, (title, choices)) in [t!("window.model"), t!("window.effort")].into_iter().zip(models).enumerate() {
-            if at == 0 && choices.len() > FEW {
-                questions.push(self.long_list(title, choices, &asking.models, cx));
-            } else if !choices.is_empty() {
-                questions.push(self.segments(title, choices, None, cx));
-            }
-        }
+        let mut questions = self.who_answers(cx);
         if asking.can_search() {
             questions.push(Self::switch("web", t!("web.title"), t!("web.says"), web, move |on, _, cx| {
                 let on = *on;
@@ -652,10 +785,11 @@ impl Control {
         // The text cannot go without the name: excluded apps are known by it.
         let set_app = Self::set_context(!app, text && !app, cx.weak_entity());
         let set_text = Self::set_context(app || !text, !(app && text), cx.weak_entity());
-        let privacy = vec![
+        let mut privacy = vec![
             Self::switch("context-app", t!("privacy.app"), t!("privacy.app_says"), app, set_app),
             Self::switch("context-text", t!("privacy.text"), t!("privacy.text_says"), app && text, set_text),
         ];
+        privacy.extend(self.kept_talks(cx));
 
         let shortcuts = shortcuts
             .into_iter()
@@ -762,6 +896,61 @@ impl Control {
             .child(Self::group(t!("send.group"), vec![send]))
             .child(Self::group(t!("window.language"), vec![languages]))
             .child(Self::group(t!("window.files"), files))
+    }
+
+    /// The assistant, its model and its effort.
+    fn who_answers(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(island) = self.island.upgrade() else { return vec![] };
+        let (asking, assistants, models) = {
+            let island = island.read(cx);
+            (island.asking(), island.assistant_choices(), island.model_choices())
+        };
+        let mut lines = vec![self.segments(t!("window.who"), assistants, Self::missing(), cx)];
+        for (at, (title, choices)) in [t!("window.model"), t!("window.effort")].into_iter().zip(models).enumerate() {
+            if at == 0 && choices.len() > FEW {
+                lines.push(self.long_list(title, choices, &asking.models, cx));
+            } else if !choices.is_empty() {
+                lines.push(self.segments(title, choices, None, cx));
+            }
+        }
+        lines
+    }
+
+    /// The conversations kept on this PC: whether to, and how to be rid of them.
+    fn kept_talks(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(island) = self.island.upgrade() else { return vec![] };
+        let keep = island.read(cx).voice().config().keep_conversations;
+        let this = cx.weak_entity();
+        let mut lines =
+            vec![Self::switch("keep-talks", t!("talk.keep"), t!("talk.keep_says"), keep, move |on, _, cx| {
+                let on = *on;
+                let _ = this.update(cx, |control, cx| {
+                    let _ = control.island.update(cx, |island, _| island.keep_conversations(on));
+                    cx.notify();
+                });
+            })];
+        let count = history::titles().len();
+        if count > 0 {
+            let sure = self.erasing_all;
+            lines.push(
+                Self::line()
+                    .child(div().flex_1().child(Self::quiet(t!("talk.count", count = count))))
+                    .child(Self::button(
+                        "erase-all",
+                        if sure { t!("talk.erase_all_sure") } else { t!("talk.erase_all") },
+                        sure,
+                        cx.listener(move |this, _, _, cx| {
+                            if sure && let Err(err) = history::erase_all() {
+                                journal::note(t!("journal.talk_not_erased", error = format_args!("{err:#}")));
+                            }
+                            this.erasing_all = !sure;
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        lines
     }
 
     /// Too many choices to show at once: the current one, and a click unfolds the
@@ -985,7 +1174,7 @@ impl Control {
             .flex_col()
             .gap(px(8.))
             .child(div().flex().gap(px(2.)).children(shown().map(|((_, time), fill)| {
-                div().h(px(10.)).w(px((BAR_W * share(*time)).max(3.))).rounded(px(3.)).bg(rgba(fill))
+                div().h(px(10.)).w(relative(share(*time))).min_w(px(3.)).rounded(px(3.)).bg(rgba(fill))
             })))
             .child(div().flex().flex_wrap().gap_x(px(18.)).gap_y(px(4.)).children(shown().map(
                 |((name, time), fill)| {
@@ -1137,10 +1326,37 @@ impl Control {
 
 impl Render for Control {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (id, page) = match self.page {
-            Page::Settings => ("settings-page", self.settings_page(cx)),
-            Page::Diagnostic => ("diagnostic-page", self.diagnostic_page(cx)),
+        let full = f32::from(window.viewport_size().width);
+        let wide = full >= WIDE;
+        let sheet = |id: &'static str, page: Div| {
+            let page = div().w_full().max_w(px(PAGE_W + 56.)).mx_auto().px(px(28.)).pt(px(6.)).pb(px(36.)).child(page);
+            div().id(id).flex_1().min_h_0().overflow_y_scroll().child(page).into_any_element()
         };
+        let page = match self.page {
+            Page::Talk => self.talk_page(if wide { full - SIDE_W } else { full }, cx),
+            Page::Settings => sheet("settings-page", self.settings_page(cx)),
+            Page::Diagnostic => sheet("diagnostic-page", self.diagnostic_page(cx)),
+        };
+        let over = (!wide && self.list_open).then(|| {
+            let close = cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.list_open = false;
+                cx.notify();
+            });
+            let side = self.side(false, cx).h_auto().absolute().top_0().bottom_0().left_0().occlude();
+            deferred(
+                div()
+                    .id("over")
+                    .occlude()
+                    .absolute()
+                    .top(px(TITLE_H))
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .bg(rgba(0x00000080))
+                    .on_click(close)
+                    .child(side),
+            )
+        });
         div()
             .size_full()
             .flex()
@@ -1148,16 +1364,24 @@ impl Render for Control {
             .font_family("Segoe UI Variable Text")
             .text_size(px(13.))
             .line_height(px(19.))
-            .child(self.side(cx))
+            .relative()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.leave(window, cx);
+                }
+            }))
+            .children(wide.then(|| self.side(true, cx)))
             .child(
-                div().flex_1().min_w_0().h_full().flex().flex_col().bg(rgba(PAGE)).child(self.title_bar(window)).child(
-                    div()
-                        .id(id)
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(div().px(px(28.)).pt(px(6.)).pb(px(36.)).child(page)),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(rgba(PAGE))
+                    .child(self.title_bar(wide, window, cx))
+                    .child(page),
             )
+            .children(over)
     }
 }

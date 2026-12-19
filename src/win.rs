@@ -9,28 +9,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
-    DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
-    DWMWA_NCRENDERING_POLICY, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-    DwmSetWindowAttribute,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
+    DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    SetWindowRgn,
+    ClientToScreen, CreateRectRgn, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, SetWindowRgn,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, SM_SWAPBUTTON, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
+
+use crate::places;
 
 /// Space between the island and the taskbar at startup, in logical pixels.
 const BOTTOM_MARGIN: f32 = 14.0;
 
-#[derive(Clone, Copy)]
+/// Windows 11 22H2 and later draw the blur themselves, with `Hwnd::acrylic`. The older
+/// way vanishes while a window is being maximized.
+pub fn has_system_backdrop() -> bool {
+    windows_version::OsVersion::current().build >= 22621
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub struct Hwnd {
     raw: isize,
 }
@@ -60,6 +72,22 @@ impl Hwnd {
         }
     }
 
+    /// Blurs the desktop behind an ordinary window, opened with `MicaBackdrop`. Windows
+    /// draws this blur as a part of the window, so it stays while the window is being
+    /// maximized or restored. Only with `has_system_backdrop`.
+    pub fn acrylic(self) {
+        let kind = DWMSBT_TRANSIENTWINDOW;
+        // SAFETY: the value lives through the call, and its size is given.
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                self.hwnd(),
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                (&raw const kind).cast(),
+                size_of_val(&kind) as u32,
+            );
+        }
+    }
+
     /// The island has the keyboard: the user is writing to the agent.
     pub fn in_front(self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd() }
@@ -76,10 +104,41 @@ impl Hwnd {
 
     /// Gives it the keyboard. Windows accepts it from the program that has it.
     pub fn bring_to_front(self) {
-        // SAFETY: the window may have closed: the call then fails.
+        // SAFETY: the window may have closed: the calls then fail.
         unsafe {
+            if IsIconic(self.hwnd()).as_bool() {
+                let _ = ShowWindow(self.hwnd(), SW_RESTORE);
+            }
             let _ = SetForegroundWindow(self.hwnd());
         }
+    }
+
+    /// It has not been closed since.
+    pub fn exists(self) -> bool {
+        // SAFETY: accepts anything.
+        unsafe { IsWindow(Some(self.hwnd())).as_bool() }
+    }
+
+    /// The program it belongs to: « Orca » for `orca.exe`. `None` for a part of
+    /// Windows, where nobody writes.
+    pub fn app_name(self) -> Option<String> {
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        // SAFETY: `length` is the room in `path`, and the handle is closed once.
+        unsafe {
+            let mut process = 0;
+            GetWindowThreadProcessId(self.hwnd(), Some(&mut process));
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+            let asked = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                windows_core::PWSTR(path.as_mut_ptr()),
+                &mut length,
+            );
+            let _ = CloseHandle(process);
+            asked.ok()?;
+        }
+        app_name(&String::from_utf16_lossy(&path[..length as usize]))
     }
 
     /// Keeps the island out of the taskbar and Alt+Tab, and removes what
@@ -166,6 +225,9 @@ impl Hwnd {
                 }
                 std::thread::sleep(Duration::from_millis(4));
             }
+            if last != grab {
+                places::change(|places| places.bar = Some(self.anchor(false)));
+            }
         }
     }
 
@@ -187,13 +249,25 @@ impl Hwnd {
     }
 
     /// The point the island grows around, in physical pixels: its current
-    /// bottom centre (wherever the user dragged it), or with `initial`, just
-    /// above the taskbar in the middle of the screen.
+    /// bottom centre (wherever the user dragged it), or with `initial`, where the
+    /// user last left it, else just above the taskbar in the middle of the screen.
     pub fn anchor(self, initial: bool) -> (i32, i32) {
         unsafe {
             let mut current = RECT::default();
             if !initial && GetWindowRect(self.hwnd(), &mut current).is_ok() {
                 return ((current.left + current.right) / 2, current.bottom);
+            }
+        }
+        // Unless its screen is no longer there.
+        if let Some((x, y)) = places::read().bar {
+            // SAFETY: plain queries and a move of our own window.
+            unsafe {
+                let on_screen = !MonitorFromPoint(POINT { x, y: y - 1 }, MONITOR_DEFAULTTONULL).is_invalid();
+                let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                // Go there first: `place` measures with the screen the window is on.
+                if on_screen && SetWindowPos(self.hwnd(), None, x, y - 1, 0, 0, flags).is_ok() {
+                    return (x, y);
+                }
             }
         }
         let work = self.work_area();
@@ -282,5 +356,37 @@ impl Hwnd {
             // The window owns the region from here on.
             let _ = SetWindowRgn(hwnd, Some(region), true);
         }
+    }
+}
+
+fn app_name(path: &str) -> Option<String> {
+    let file = path.rsplit('\\').next()?;
+    let name = file.rsplit_once('.').map_or(file, |(name, _)| name);
+    let known = match name.to_lowercase().as_str() {
+        "explorer" | "searchhost" | "startmenuexperiencehost" | "shellexperiencehost" | "lockapp" => return None,
+        "windowsterminal" | "openconsole" | "conhost" => "Terminal",
+        "code" => "VS Code",
+        "msedge" => "Edge",
+        "winword" => "Word",
+        "ms-teams" => "Teams",
+        _ => "",
+    };
+    if !known.is_empty() {
+        return Some(known.to_string());
+    }
+    let mut letters = name.chars();
+    letters.next().map(|first| first.to_uppercase().chain(letters).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::app_name;
+
+    #[test]
+    fn apps_have_the_names_people_use() {
+        let name = |path: &str| app_name(path);
+        assert_eq!(name(r"C:\Programs\orca\orca.exe").as_deref(), Some("Orca"));
+        assert_eq!(name(r"C:\Apps\WindowsTerminal.exe").as_deref(), Some("Terminal"));
+        assert_eq!(name(r"C:\Windows\explorer.exe"), None);
     }
 }
