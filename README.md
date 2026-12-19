@@ -69,11 +69,13 @@ S'il est allumé, il prend aussi le relais quand le fournisseur ne répond pas o
 
 Clique sur l'icône de Murmure près de l'horloge, ou sur « Conversations » dans le menu de la barre. Un clic droit sur l'icône propose aussi le diagnostic et de quitter Murmure. Elle a trois pages :
 
-- **Conversations** : tes questions et leurs réponses, celles de la barre comprises. Écris ta question (Maj + Entrée va à la ligne) ou clique sur « Parler » : elle part quand tu te tais. « Coller dans… » écrit la réponse dans l'app où tu étais, ou chez l'agent choisi dans « Écrire dans », sans l'envoyer.
+- **Conversations** : tes questions et leurs réponses, celles de la barre comprises. Écris ta question (Maj + Entrée va à la ligne) ou clique sur le micro : elle part quand tu te tais. Le nom du modèle, à gauche, ouvre le choix de l'assistant, du modèle, de l'effort et de la vitesse ; tape quelques lettres pour chercher. Demande « un schéma » et il est dessiné dans la réponse : passe la souris dessus pour l'ouvrir en grand. « Coller dans… » écrit la réponse dans l'app où tu étais, ou chez l'agent choisi dans « Écrire dans », sans l'envoyer.
 - **Réglages** : le micro et son test, la transcription et les clés, la vie privée, les raccourcis, la langue de l'app (français ou anglais, celle de Windows au départ), les fichiers.
 - **Diagnostic** : où est passé le temps de la dernière dictée, ce qui a été entendu et écrit, et le journal. « Copier le diagnostic » n'emporte jamais ce que tu as dit. Tout est oublié à la fermeture de Murmure.
 
-Rétrécis la fenêtre pour la garder à côté d'Orca : la liste se range derrière le bouton en haut à gauche. La fenêtre et la barre reviennent là où tu les as laissées.
+Le bouton en haut à gauche, ou **Ctrl + B**, ouvre et ferme la barre latérale. « Chercher » y retrouve un mot dans toutes tes conversations. Rétrécis la fenêtre pour la garder à côté d'Orca.
+
+L'éclair « Rapide » n'apparaît que pour les modèles qui l'ont. Il coûte plus : Claude le facture en plus de l'abonnement, sur des crédits à activer dans ton compte ; Codex use ton quota plus vite. La fenêtre et la barre reviennent là où tu les as laissées.
 
 Dans la barre, l'icône de fenêtre en haut d'une réponse continue la conversation en grand.
 

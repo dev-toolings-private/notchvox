@@ -42,6 +42,8 @@ pub struct Config {
     /// Assistant -> its model, and how hard it thinks (`agent::EFFORTS`).
     pub models: BTreeMap<String, String>,
     pub efforts: BTreeMap<String, String>,
+    /// Assistant -> `fast` or `ultrafast`, for the models that have it. It costs more.
+    pub speeds: BTreeMap<String, String>,
     /// Whether they may search the web.
     pub web: bool,
     /// Keep the conversations with the assistants on this PC. Else they are gone when
@@ -79,6 +81,7 @@ impl Default for Config {
             assistant: String::new(),
             models: BTreeMap::new(),
             efforts: BTreeMap::new(),
+            speeds: BTreeMap::new(),
             web: true,
             keep_conversations: true,
             paste_delay_ms: 40,

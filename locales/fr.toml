@@ -94,6 +94,10 @@ clear = "Vider"
 copy = "Copier le diagnostic"
 copied = "Copié"
 
+[drawing]
+unreadable = "Ce schéma est mal formé. Redemande-le."
+not_opened = "schéma non ouvert : {error}"
+
 [effort]
 low = "Faible"
 low_says = "Il répond presque tout de suite."
@@ -220,6 +224,11 @@ clipboard = "presse-papiers"
 no_app = "aucune app au premier plan"
 refused = "Windows a refusé la saisie"
 
+[picker]
+search = "Chercher un modèle"
+nothing = "Aucun modèle de ce nom."
+no_effort = "Pas de réglage pour ce modèle."
+
 [privacy]
 app = "Donner le nom de l'app active"
 app_says = "Le nettoyage s'adapte à Slack, à un e-mail ou à du code."
@@ -277,6 +286,15 @@ blocked = "Windows bloque la dictée tant que « Reconnaissance vocale en ligne 
 open_settings = "Ouvrir les paramètres"
 nothing = "Je n'ai rien entendu."
 
+[speed]
+refused = "Réponse à la vitesse normale : le mode rapide demande des crédits, à activer sur ton compte Claude."
+title = "Vitesse"
+normal = "Normale"
+fast = "Rapide"
+ultrafast = "Ultra-rapide"
+claude_says = "Payé en plus de ton abonnement, avec tes crédits Claude."
+quota_says = "Ton quota s'use plus vite."
+
 [stay]
 title = "Garder le micro ouvert après une phrase"
 no = "Non"
@@ -293,6 +311,8 @@ cleanup = "Nettoyage"
 paste = "Collage"
 
 [talk]
+find = "Chercher"
+not_found = "Aucune conversation ne contient ces mots."
 list = "Conversations"
 new = "Nouvelle conversation"
 today = "Aujourd'hui"
@@ -302,7 +322,6 @@ start = "Qu'est-ce que tu veux savoir ?"
 elsewhere = "Depuis une autre app, appuie sur"
 and_speak = "et parle."
 hint = "Écris ta question, ou parle"
-speak = "Parler"
 on_silence = "La question part quand tu te tais"
 copy = "Copier"
 paste_in = "Coller dans {name}"

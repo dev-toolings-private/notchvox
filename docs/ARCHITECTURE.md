@@ -53,6 +53,7 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 | `island.rs` | the floating bar and its states |
 | `tray.rs` | the icon by the clock and its menu |
 | `window.rs`, `chat.rs`, `journal.rs` | the ordinary window (settings, diagnostic); its conversations page; the messages and timings it shows |
+| `answer.rs` | what an answer looks like: text, code, and drawings |
 | `history.rs` | the conversations, in SQLite, and what is being asked right now |
 | `places.rs` | where the bar and the window were left |
 | `voice.rs` | one recording: microphone → provider or server → paste or question |
@@ -73,6 +74,9 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - A USB microphone has neither problem. `audio::choose` prefers it to a wireless headset, looks again at every recording, and respects a choice made in the bar or in Windows.
 - `make debug` opens the Diagnostic page and keeps the last recording in `%TEMP%\murmure-dernier-son.wav`, to hear what the microphone really sends. Otherwise no sound is written to disk.
 - `history.rs` is the one place that knows a conversation: the bar and the window both ask it. An assistant's own session is kept in memory only; after a restart the last ten exchanges are told again. `secure_delete` is on: what is erased leaves the file. The assistants keep their own copies.
+- The window has the surfaces of the bar's panel (`island::color`): one piece of smoked glass, a raised card, chips, a white button. The thread and the list of models are laid out like T3 Code's (MIT), and the marks in `assets/logos` are its files. `Icons`, in `main.rs`, serves them next to the Lucide icons.
+- A drawing is an SVG written by the assistant, following `DRAWINGS` in `agent.rs`. `answer::drawing` refuses any that names something outside itself: the SVG library would open files of this PC, and the assistant may have read a hostile page.
+- The speeds come from the assistants themselves (`codex debug models`); for Claude Code, only Opus 5.5 is offered, the one whose documentation says it works without a terminal. Its answer tells when it was refused (`fast_mode_state`).
 - The window has no microphone of its own: `Island::listen_for_window` lends the bar's, and the words come back through `take_said`. The window must never call the island while the island is updating it: see the `defer` in `open_window`.
 - The ordinary window is blurred by Windows itself (`Hwnd::acrylic`, Windows 11 22H2 and later). GPUI's `Blurred` vanishes while the window is being maximized. See `.memory/window-maximize-animation.md`.
 - A terminal inside another app (Orca, VS Code) is recognised by its field, which xterm.js always calls `xterm-helper-textarea`. `orca` does not tell which terminal is in sight, so the title written above the pane is compared with the agents' own. No match means a bare terminal: one line, and no Enter by itself.

@@ -18,7 +18,7 @@ use anyhow::{Context as _, bail};
 use serde_json::{Value, json};
 
 use crate::acp::{Agent, Refusal};
-use crate::agent::{EFFORTS, Found, Model, SignInRequired, State};
+use crate::agent::{EFFORTS, Found, Model, SPEEDS, SignInRequired, State};
 use crate::t;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -39,6 +39,8 @@ pub struct Request<'a> {
     pub model: &'a str,
     /// Empty when the model has no choice of efforts.
     pub effort: &'a str,
+    /// Of `agent::SPEEDS`, or empty.
+    pub speed: &'a str,
     pub web: bool,
     /// Who it is and how it speaks.
     pub system: &'a str,
@@ -50,6 +52,8 @@ pub struct Request<'a> {
 pub struct Answer {
     pub text: String,
     pub session: Option<String>,
+    /// What it could not do as asked.
+    pub note: Option<&'static str>,
 }
 
 impl Tool {
@@ -167,7 +171,10 @@ impl Tool {
             return Ok(vec![]);
         }
         let all: Vec<String> = EFFORTS.iter().map(|e| e.id.to_string()).collect();
-        let model = |(id, name, says)| Model::new(id, name, says, &all);
+        // Fable has it too, but the documentation does not say that it can be asked for
+        // without a terminal (code.claude.com/docs/en/fast-mode, read on 2026-12-19).
+        let speeds = |id: &str| if id == "claude-opus-5-5" { vec!["fast"] } else { vec![] };
+        let model = |(id, name, says)| Model { speeds: speeds(id), ..Model::new(id, name, says, &all) };
         Ok([
             ("claude-fable-5-2", "Claude Fable 5.2", t!("model.ablest")),
             ("claude-opus-5-5", "Claude Opus 5.5", t!("model.able")),
@@ -193,6 +200,9 @@ impl Tool {
         if !request.effort.is_empty() {
             command.args(["--effort", request.effort]);
         }
+        if request.speed == "fast" {
+            command.args(["--settings", r#"{"fastMode":true}"#]);
+        }
         if let Some(session) = request.session {
             command.args(["--resume", session]);
         }
@@ -205,7 +215,13 @@ impl Tool {
             }
             bail!("Claude Code : {}", if text.is_empty() { t!("assistant.unknown_error") } else { text });
         }
-        Ok(Answer { text: text.to_string(), session: answer["session_id"].as_str().map(String::from) })
+        // Without credits it answers all the same, at the usual speed.
+        let refused = request.speed == "fast" && answer["fast_mode_state"] == "off";
+        Ok(Answer {
+            text: text.to_string(),
+            session: answer["session_id"].as_str().map(String::from),
+            note: refused.then(|| t!("speed.refused")),
+        })
     }
 
     // ------------------------------------------------------------------ Codex
@@ -240,6 +256,9 @@ impl Tool {
         }
         if !request.effort.is_empty() {
             command.args(["-c", &format!("model_reasoning_effort=\"{}\"", request.effort)]);
+        }
+        if let Some(tier) = codex_tier(request.speed) {
+            command.args(["-c", &format!("service_tier=\"{tier}\"")]);
         }
         if let Some(session) = request.session {
             command.args(["resume", session]);
@@ -354,7 +373,7 @@ impl Tool {
             if !request.effort.is_empty() {
                 agent.choose(&mut session, "thought_level", request.effort, LOOK)?;
             }
-            Ok(Answer { text: agent.ask(&session, request.question, ANSWER)?, session: Some(session.id) })
+            Ok(Answer { text: agent.ask(&session, request.question, ANSWER)?, session: Some(session.id), note: None })
         };
         ask().map_err(explain)
     }
@@ -458,9 +477,22 @@ fn codex_models(catalog: &Value) -> Vec<Model> {
         let id = m["slug"].as_str()?;
         let levels = m["supported_reasoning_levels"].as_array().into_iter().flatten();
         let efforts: Vec<String> = levels.filter_map(|l| l["effort"].as_str().map(String::from)).collect();
-        Some(Model::new(id, m["display_name"].as_str().unwrap_or(id), openai_says(id), &efforts))
+        let tiers = m["service_tiers"].as_array().cloned().unwrap_or_default();
+        let has = |speed: &&str| tiers.iter().any(|tier| tier["id"].as_str() == codex_tier(speed));
+        let speeds = SPEEDS.into_iter().filter(has).collect();
+        let name = m["display_name"].as_str().unwrap_or(id);
+        Some(Model { speeds, ..Model::new(id, name, openai_says(id), &efforts) })
     };
     (if recent.is_empty() { all } else { recent }).into_iter().filter_map(model).collect()
+}
+
+/// What Codex calls a speed of ours.
+fn codex_tier(speed: &str) -> Option<&'static str> {
+    match speed {
+        "fast" => Some("priority"),
+        "ultrafast" => Some("ultrafast"),
+        _ => None,
+    }
 }
 
 /// OpenAI names its sizes the same way from one version to the next.
@@ -516,7 +548,7 @@ fn codex_answer(events: &str) -> Result<Option<Answer>, String> {
         }
     }
     match (text, error) {
-        (Some(text), _) => Ok(Some(Answer { text, session })),
+        (Some(text), _) => Ok(Some(Answer { text, session, note: None })),
         (None, Some(error)) => Err(error),
         (None, None) => Ok(None),
     }
@@ -542,7 +574,7 @@ fn grok_answer(events: &str) -> Result<Option<Answer>, String> {
     match error {
         Some(error) => Err(error),
         None if text.trim().is_empty() => Ok(None),
-        None => Ok(Some(Answer { text: text.trim().to_string(), session })),
+        None => Ok(Some(Answer { text: text.trim().to_string(), session, note: None })),
     }
 }
 

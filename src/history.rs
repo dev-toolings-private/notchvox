@@ -40,6 +40,7 @@ pub struct View {
     pub exchanges: Vec<Exchange>,
     pub pending: Option<Asked>,
     pub failed: Option<(Asked, Failure)>,
+    pub note: Option<&'static str>,
 }
 
 impl View {
@@ -89,6 +90,8 @@ struct Memory {
     /// With a number: an answer that comes after the user gave up is dropped.
     pending: HashMap<String, (u64, Asked)>,
     failed: HashMap<String, (Asked, Failure)>,
+    /// What the last answer could not do as asked.
+    notes: HashMap<String, &'static str>,
     asked: u64,
 }
 
@@ -144,6 +147,7 @@ impl Memory {
             live: HashMap::new(),
             pending: HashMap::new(),
             failed: HashMap::new(),
+            notes: HashMap::new(),
             asked: 0,
         }
     }
@@ -263,11 +267,26 @@ pub fn titles() -> Vec<Title> {
     })
 }
 
+/// The conversations where these words were said, by either side.
+pub fn matching(words: &str) -> Vec<String> {
+    // « % » and « _ » mean something to SQL.
+    let words = words.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let pattern = format!("%{words}%");
+    let find = |base: &Connection| -> rusqlite::Result<Vec<String>> {
+        let mut query = base.prepare_cached(
+            "SELECT DISTINCT talk FROM exchanges WHERE question LIKE ?1 ESCAPE '\\' OR answer LIKE ?1 ESCAPE '\\'",
+        )?;
+        query.query_map([&pattern], |row| row.get(0))?.collect()
+    };
+    with(|memory| memory.bases().flat_map(|base| find(base).map_err(note).unwrap_or_default()).collect())
+}
+
 pub fn view(id: &str) -> View {
     with(|memory| View {
         exchanges: memory.exchanges(id),
         pending: memory.pending.get(id).map(|(_, asked)| asked.clone()),
         failed: memory.failed.get(id).cloned(),
+        note: memory.notes.get(id).copied(),
     })
 }
 
@@ -279,6 +298,7 @@ pub fn ask(id: &str, question: &str, voice: Vec<u8>) -> Option<u64> {
             return None;
         }
         memory.failed.remove(id);
+        memory.notes.remove(id);
         memory.asked += 1;
         let asked = Asked { question: question.to_string(), voice, since: Instant::now() };
         memory.pending.insert(id.to_string(), (memory.asked, asked));
@@ -305,6 +325,7 @@ pub fn answer(id: &str, number: u64, config: &Config) {
                 let by = conversation.by().to_string();
                 let exchange = Exchange { question: asked.question, reply, by, voice: asked.voice };
                 memory.add(id, &exchange, config.keep_conversations);
+                memory.notes.extend(conversation.note().map(|note| (id.to_string(), note)));
                 memory.live.insert(id.to_string(), conversation);
             }
             Err(err) => _ = memory.failed.insert(id.to_string(), (asked, err.into())),
@@ -477,6 +498,8 @@ mod tests {
 
         add(&id, &exchange("Trois"), Conversation::default(), false);
         assert_eq!(view(&id).exchanges.len(), 1);
+        assert!(matching("rois").contains(&id) && matching("réponse").is_empty() || matching("ponse").contains(&id));
+        assert!(matching("%").is_empty() && matching("_").is_empty());
         erase(&id).unwrap();
         assert!(view(&id).is_empty() && !titles().iter().any(|title| title.id == id));
     }

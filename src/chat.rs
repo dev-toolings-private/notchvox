@@ -1,24 +1,31 @@
 //! The conversations, in the ordinary window: the list on the side, one of them to
 //! read, and the place where one types or speaks. A part of `window.rs`.
 //!
-//! A question spoken keeps the trace of its voice in the margin; a typed one has none.
+//! The surfaces are those of the bar's panel: smoked glass, a raised card to write in,
+//! chips, and a white button. The thread and the choice of a model are laid out like
+//! T3 Code's (MIT, github.com/pingdotgg/t3code).
 
 use gpui_kit::component::input::{Textarea, TextareaState};
 
 use super::*;
-use crate::agent::Failure;
+use crate::agent::{Failure, Model};
+use crate::answer;
 use crate::history::{self, Asked, Exchange, Title};
 use crate::island::{
-    CODE_FONT, Ears, ICON_ALERT, ICON_COPY, ICON_GLOBE, ICON_OPEN, ICON_PASTE, ICON_SEND, ICON_X, Said,
+    CODE_FONT, Ears, ICON_ALERT, ICON_COPY, ICON_FAST, ICON_GLOBE, ICON_PASTE, ICON_SEND, ICON_X, Said,
 };
 
-/// The column that is read, and the box under it, which sticks out on both sides.
-const COLUMN: f32 = 640.0;
-const COMPOSER: f32 = 704.0;
-/// Room for the traces in the margin: else they go above the question.
-const MARGIN: f32 = 130.0;
+/// The column that is read, and the composer under it.
+const COLUMN: f32 = 736.0;
+/// The list of models, and the efforts beside it.
+const PICKER: (f32, f32) = (552.0, 412.0);
+const RAIL: f32 = 48.0;
+/// More lines than this are not drawn: one types a few letters instead.
+const MAX_MODELS: usize = 80;
 /// Bars of sound while the user speaks.
-const WAVE: usize = 92;
+const WAVE: usize = 120;
+/// Over a page, nothing may show through.
+const POPUP: u32 = 0x282630;
 /// Links shown under an answer.
 const MAX_SOURCES: usize = 3;
 
@@ -29,8 +36,13 @@ pub(super) struct Chat {
     question: Entity<TextareaState>,
     wave: VecDeque<f32>,
     scroll: ScrollHandle,
-    /// Who answers is being chosen, above the box.
-    picking: bool,
+    /// Who answers is being chosen: the assistant whose models are shown.
+    picking: Option<usize>,
+    search: Entity<InputState>,
+    /// Words to find in the conversations.
+    find: Entity<InputState>,
+    /// A click outside just closed that: the same click must not open it again.
+    picked_at: Instant,
     /// The conversation whose bin was clicked once.
     erasing: Option<String>,
     /// The answer just copied.
@@ -55,6 +67,24 @@ impl Chat {
             _ => {}
         })
         .detach();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(t!("picker.search")));
+        cx.subscribe_in(&search, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                if let Some((who, model)) = this.offered(cx).into_iter().next() {
+                    this.pick_model(who, model.id, window, cx);
+                }
+            }
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        })
+        .detach();
+        let find = cx.new(|cx| InputState::new(window, cx).placeholder(t!("talk.find")));
+        cx.subscribe(&find, |_, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                cx.notify();
+            }
+        })
+        .detach();
         let talk = talk.unwrap_or_else(history::new_id);
         let scroll = ScrollHandle::new();
         scroll.scroll_to_bottom();
@@ -64,7 +94,10 @@ impl Chat {
             question,
             wave: VecDeque::from(vec![0.0; WAVE]),
             scroll,
-            picking: false,
+            picking: None,
+            search,
+            find,
+            picked_at: Instant::now(),
             erasing: None,
             copied: None,
             command_copied: false,
@@ -83,6 +116,8 @@ impl Chat {
 
     pub(super) fn translate(&self, window: &mut Window, cx: &mut Context<Control>) {
         self.question.update(cx, |question, cx| question.set_placeholder(t!("talk.hint"), window, cx));
+        self.search.update(cx, |search, cx| search.set_placeholder(t!("picker.search"), window, cx));
+        self.find.update(cx, |find, cx| find.set_placeholder(t!("talk.find"), window, cx));
     }
 }
 
@@ -123,7 +158,7 @@ impl Control {
         self.chat.talk = talk.unwrap_or_else(history::new_id);
         self.chat.count = history::view(&self.chat.talk).exchanges.len();
         (self.chat.erasing, self.chat.copied, self.chat.problem) = (None, None, None);
-        (self.chat.picking, self.chat.command_copied, self.list_open) = (false, false, false);
+        (self.chat.picking, self.chat.command_copied, self.list_open) = (None, false, false);
         self.chat.scroll = ScrollHandle::new();
         self.chat.scroll.scroll_to_bottom();
         self.show(Page::Talk, cx);
@@ -146,7 +181,7 @@ impl Control {
 
     fn ask(&mut self, question: String, voice: Vec<u8>, cx: &mut Context<Self>) {
         let Some(island) = self.island.upgrade() else { return };
-        (self.chat.picking, self.chat.problem, self.chat.command_copied) = (false, None, false);
+        (self.chat.picking, self.chat.problem, self.chat.command_copied) = (None, None, false);
         let talk = self.chat.talk.clone();
         let Some(number) = history::ask(&talk, &question, voice) else { return };
         let config = island.read(cx).voice().config().clone();
@@ -176,7 +211,7 @@ impl Control {
     }
 
     fn speak(&mut self, cx: &mut Context<Self>) {
-        (self.chat.picking, self.chat.problem) = (false, None);
+        (self.chat.picking, self.chat.problem) = (None, None);
         self.chat.wave = VecDeque::from(vec![0.0; WAVE]);
         let _ = self.island.update(cx, |island, cx| island.listen_for_window(true, cx));
         cx.notify();
@@ -192,8 +227,11 @@ impl Control {
         let listens = self.island.upgrade().is_some_and(|island| island.read(cx).ears().is_some());
         if listens {
             self.stop_listening(cx);
-        } else if self.chat.picking || self.list_open || self.chat.erasing.is_some() {
-            (self.chat.picking, self.list_open, self.chat.erasing) = (false, false, None);
+        } else if self.chat.picking.take().is_some() {
+            self.focus_question(window, cx);
+            cx.notify();
+        } else if self.list_open || self.chat.erasing.is_some() {
+            (self.list_open, self.chat.erasing) = (false, None);
             cx.notify();
         } else if self.page == Page::Talk {
             self.stop_answer(window, cx);
@@ -218,11 +256,27 @@ impl Control {
 
     // ---------------------------------------------------------------- render
 
+    pub(super) fn find_field(&self) -> impl IntoElement + use<> {
+        div()
+            .h(px(32.))
+            .flex_none()
+            .pl(px(10.))
+            .flex()
+            .items_center()
+            .child(svg().path("icons/search.svg").flex_none().size(px(15.)).text_color(ink(DETAIL)))
+            .child(div().flex_1().min_w_0().ml(px(-2.)).child(Input::new(&self.chat.find).appearance(false)))
+    }
+
     pub(super) fn talk_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        let words = self.chat.find.read(cx).value().trim().to_string();
+        let found = (!words.is_empty()).then(|| history::matching(&words));
+        let titles = history::titles().into_iter();
+        let titles: Vec<Title> =
+            titles.filter(|title| found.as_ref().is_none_or(|found| found.contains(&title.id))).collect();
         let today = history::today();
         let mut day = "";
         let mut lines = Vec::new();
-        for (at, title) in history::titles().into_iter().enumerate() {
+        for (at, title) in titles.into_iter().enumerate() {
             let its = match today - title.day {
                 ..=0 => t!("talk.today"),
                 1 => t!("talk.yesterday"),
@@ -233,6 +287,9 @@ impl Control {
                 lines.push(Self::quiet(its).flex_none().px(px(10.)).pt(px(16.)).pb(px(5.)).into_any_element());
             }
             lines.push(self.talk_line(at, title, cx));
+        }
+        if lines.is_empty() && found.is_some() {
+            lines.push(Self::quiet(t!("talk.not_found")).px(px(10.)).pt(px(12.)).into_any_element());
         }
         div().id("talks").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().children(lines).into_any_element()
     }
@@ -284,41 +341,57 @@ impl Control {
             .into_any_element()
     }
 
-    pub(super) fn talk_page(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The question that began the conversation, above it.
+    pub(super) fn talk_title(&self) -> String {
+        let view = history::view(&self.chat.talk);
+        let first = view.exchanges.first().map(|e| e.question.clone());
+        let first = first.or(view.pending.map(|asked| asked.question));
+        first.map_or(String::new(), |question| question.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    pub(super) fn talk_page(&self, width: f32, height: f32, cx: &mut Context<Self>) -> AnyElement {
         let view = history::view(&self.chat.talk);
         let ears = self.island.upgrade().and_then(|island| island.read(cx).ears());
-        let margin = width >= COLUMN + 2.0 * MARGIN;
-        let side = if width < 500.0 { 24. } else { 40. };
-        let composer = self.composer(ears.as_ref(), view.pending.is_some(), cx).into_any_element();
+        let side = if width < 500.0 { 16. } else { 32. };
+        let new = view.is_empty();
+        // What is left above the composer, for the list of models.
+        let room = if new { height / 2. - 70. } else { height - TITLE_H - 150. };
+        let room = ((width - 2. * side).min(COLUMN), room);
+        let composer = self.composer(ears.as_ref(), view.pending.is_some(), view.note, room, cx);
         let column = || div().w_full().max_w(px(COLUMN + 2. * side)).mx_auto().px(px(side));
 
-        if view.is_empty() {
-            let (title, height) = if width < 500.0 { (24., 32.) } else { (30., 38.) };
+        if new {
             let keys = self.island.upgrade().and_then(|island| island.read(cx).shortcuts()[1].1);
-            let start =
-                column().child(Self::heading(title, height).child(t!("talk.start"))).children(keys.map(|keys| {
-                    div()
-                        .mt(px(8.))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(7.))
-                        .text_size(px(15.))
-                        .line_height(px(24.))
-                        .text_color(ink(0.62))
-                        .child(t!("talk.elsewhere"))
-                        .child(div().flex().gap(px(4.)).children(keys.iter().map(|key| Island::kbd(key))))
-                        .child(t!("talk.and_speak"))
-                }));
+            let hint = keys.map(|keys| {
+                div()
+                    .mt(px(8.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .text_size(px(13.))
+                    .text_color(ink(DETAIL))
+                    .child(t!("talk.elsewhere"))
+                    .child(div().flex().gap(px(4.)).children(keys.iter().map(|key| Island::kbd(key))))
+                    .child(t!("talk.and_speak"))
+            });
+            let start = div()
+                .font_family("Segoe UI Variable Display")
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(24.))
+                .line_height(px(32.))
+                .text_center()
+                .child(t!("talk.start"));
             return div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
                 .justify_center()
-                .pb(px(40.))
-                .child(start)
-                .child(div().mt(px(26.)).child(composer))
+                .pb(px(48.))
+                .child(column().child(start).children(hint))
+                .child(column().mt(px(24.)).child(composer))
                 .into_any_element();
         }
 
@@ -327,22 +400,21 @@ impl Control {
         let mut parts: Vec<AnyElement> = Vec::new();
         for (at, exchange) in view.exchanges.iter().enumerate() {
             let app = app.clone().filter(|_| at == last);
-            parts.push(
-                Self::question(&exchange.question, &exchange.voice, margin, width)
-                    .child(Self::answer(&exchange.reply.text))
-                    .child(self.foot(at, exchange, app, cx))
-                    .into_any_element(),
-            );
+            let text = answer::view(&format!("talk-{at}"), &exchange.reply.text, room.0 - 8.);
+            let answer = Self::answer().child(text).child(self.foot(at, exchange, app, cx));
+            let part = div().child(self.bubble(at, &exchange.question, &exchange.voice, cx)).child(answer);
+            parts.push(part.into_any_element());
         }
+        let at = parts.len();
         if let Some(asked) = &view.pending {
-            let waiting = Self::question(&asked.question, &asked.voice, margin, width);
-            parts.push(waiting.child(self.waiting(asked)).into_any_element());
+            let question = self.bubble(at, &asked.question, &asked.voice, cx);
+            parts.push(div().child(question).child(self.waiting(asked, cx)).into_any_element());
         }
         if let Some((asked, failure)) = &view.failed {
-            let failed = Self::question(&asked.question, &asked.voice, margin, width);
-            parts.push(failed.child(self.failure(failure, cx)).into_any_element());
+            let question = self.bubble(at, &asked.question, &asked.voice, cx);
+            parts.push(div().child(question).child(self.failure(failure, cx)).into_any_element());
         }
-        let first = parts.len();
+        let count = parts.len();
         div()
             .flex_1()
             .min_h_0()
@@ -355,88 +427,95 @@ impl Control {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .pt(px(22.))
-                    .pb(px(34.))
+                    .pt(px(16.))
+                    .pb(px(28.))
                     .children(parts.into_iter().enumerate().map(|(at, part)| {
                         // One child per exchange: the scroll goes from one to another.
-                        column().when(at + 1 < first, |s| s.pb(px(46.))).child(part)
+                        column().when(at + 1 < count, |s| s.pb(px(28.))).child(part)
                     })),
             )
-            .child(div().flex_none().pb(px(if width < 500.0 { 16. } else { 26. })).child(composer))
+            .child(column().flex_none().pb(px(16.)).child(composer))
             .into_any_element()
     }
 
-    fn heading(size: f32, height: f32) -> Div {
+    /// A question. What can be done with it shows under the mouse.
+    fn bubble(&self, at: usize, text: &str, voice: &[u8], cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let copied = text.to_string();
+        let spoken =
+            (!voice.is_empty()).then(|| svg().path("icons/mic.svg").flex_none().size(px(12.)).text_color(ink(DETAIL)));
+        let copy = Self::small_button(("copy-question", at), ICON_COPY).on_click(cx.listener(move |_, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
+        }));
         div()
-            .font_family("Segoe UI Variable Display")
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_size(px(size))
-            .line_height(px(height))
+            .group("question")
+            .flex()
+            .flex_col()
+            .items_end()
+            .child(
+                div()
+                    .max_w(relative(0.8))
+                    .px(px(14.))
+                    .py(px(9.))
+                    .rounded(px(14.))
+                    .bg(rgba(color::BUBBLE))
+                    .text_size(px(14.))
+                    .line_height(px(22.))
+                    .child(text.to_string()),
+            )
+            .child(
+                div()
+                    .h(px(26.))
+                    .pr(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .invisible()
+                    .group_hover("question", |s| s.visible())
+                    .children(spoken)
+                    .child(copy),
+            )
     }
 
-    /// A question, as the title of its answer. Its voice is in the margin when there
-    /// is one.
-    fn question(text: &str, voice: &[u8], margin: bool, width: f32) -> Div {
-        let (size, height) = if width < 500.0 { (18., 25.) } else { (21., 29.) };
-        let trace = (!voice.is_empty()).then(|| {
-            let bars = voice.iter().map(|level| {
-                let tall = 3. + f32::from(*level) / 100. * 27.;
-                div().w(px(2.)).h(px(tall)).rounded_full().bg(rgb(color::ACCENT))
-            });
-            let trace = div().h(px(height)).flex().flex_none().items_center().gap(px(2.)).children(bars);
-            if margin { trace.absolute().top_0().right(relative(1.)).mr(px(20.)) } else { trace.mb(px(6.)) }
-        });
-        div().relative().children(trace).child(Self::heading(size, height).child(text.to_string()))
+    /// A square with only an icon.
+    fn small_button(id: impl Into<ElementId>, icon: &'static str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(px(24.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink(0.08)))
+            .child(svg().path(icon).size(px(13.)).text_color(ink(0.55)))
     }
 
-    fn answer(text: &str) -> impl IntoElement {
-        let paragraphs = text.split("\n\n").map(str::trim).filter(|part| !part.is_empty());
-        let paragraph = |text: &str| div().flex().flex_col().children(text.lines().map(Self::line_of_answer));
+    fn answer() -> Div {
         div()
-            .mt(px(12.))
+            .mt(px(6.))
+            .px(px(4.))
             .flex()
             .flex_col()
             .gap(px(10.))
-            .text_size(px(15.))
-            .line_height(px(25.))
-            .text_color(ink(0.84))
-            .children(paragraphs.map(paragraph))
+            .text_size(px(14.))
+            .line_height(px(23.))
+            .text_color(ink(0.96))
     }
 
-    /// Word by word when there is code in it, so that a command stays in one piece.
-    fn line_of_answer(line: &str) -> Div {
-        let Some(words) = words(line) else { return div().child(line.to_string()) };
-        let words = words.into_iter().map(|word| {
-            let parts = word.into_iter().map(|(text, code)| {
-                if !code {
-                    return div().child(text);
-                }
-                div()
-                    .max_w_full()
-                    .px(px(6.))
-                    .rounded(px(5.))
-                    .bg(ink(0.09))
-                    .font_family(CODE_FONT)
-                    .text_size(px(13.))
-                    .line_height(px(21.))
-                    .text_color(ink(1.))
-                    .child(text)
-            });
-            div().max_w_full().flex().items_center().children(parts)
-        });
-        div().flex().flex_wrap().items_center().gap_x(px(4.)).children(words)
-    }
-
-    /// Who answered, from where, and what to do with it.
+    /// What to do with an answer, where it comes from, and who gave it.
     fn foot(&self, at: usize, exchange: &Exchange, app: Option<String>, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |name: &'static str, icon: &'static str, tint: Rgba, label: String| {
             div()
                 .id((name, at))
+                .h(px(24.))
+                .px(px(6.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
+                .gap(px(5.))
+                .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|s| s.text_color(ink(1.)))
+                .hover(|s| s.bg(ink(0.08)).text_color(ink(1.)))
                 .child(svg().path(icon).flex_none().size(px(13.)).text_color(tint))
                 .child(div().max_w(px(230.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
         };
@@ -447,45 +526,66 @@ impl Control {
         });
         let copied = self.chat.copied == Some(at);
         let (text, written) = (exchange.reply.text.clone(), exchange.reply.text.clone());
-        let copy = if copied { t!("diagnostic.copied") } else { t!("talk.copy") };
+        let copy = if copied { "icons/check.svg" } else { ICON_COPY };
+        let copy = Self::small_button(("copy-answer", at), copy).on_click(cx.listener(move |this, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            this.chat.copied = Some(at);
+            cx.notify();
+        }));
+        let hand_over = app.map(|name| {
+            let label = t!("talk.paste_in", name = name);
+            item("hand-over", ICON_PASTE, rgb(color::ACCENT), label).on_click(cx.listener(move |this, _, _, cx| {
+                let text = written.clone();
+                let _ = this.island.update(cx, |island, cx| island.hand_over(text, cx));
+            }))
+        });
         div()
-            .mt(px(14.))
+            // The icons line up with the text above.
+            .ml(px(-6.))
             .flex()
             .flex_wrap()
-            .gap_x(px(16.))
-            .gap_y(px(6.))
+            .items_center()
+            .gap(px(2.))
             .text_size(px(12.))
             .line_height(px(18.))
             .text_color(ink(0.52))
-            .child(exchange.by.clone())
+            .child(copy)
+            .children(hand_over)
             .children(sources)
-            .child(item("copy-answer", ICON_COPY, ink(DETAIL), copy.into()).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                    this.chat.copied = Some(at);
-                    cx.notify();
-                },
-            )))
-            .children(app.map(|name| {
-                item("hand-over", ICON_PASTE, rgb(color::ACCENT), t!("talk.paste_in", name = name))
-                    .text_color(ink(1.))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let text = written.clone();
-                        let _ = this.island.update(cx, |island, cx| island.hand_over(text, cx));
-                    }))
-            }))
+            .child(
+                div()
+                    .px(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .children(logo_of_model(&exchange.by).map(|id| logo(id, 12.)))
+                    .child(short(&exchange.by).to_string()),
+            )
     }
 
-    fn waiting(&self, asked: &Asked) -> impl IntoElement {
+    fn waiting(&self, asked: &Asked, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let turn = Transformation::rotate(radians(self.ticks as f32 * 0.12));
+        let circle = svg().path("icons/circle-dashed.svg").flex_none().size(px(14.)).text_color(ink(0.62));
         div()
-            .mt(px(14.))
+            .mt(px(8.))
+            .px(px(4.))
             .flex()
             .items_center()
-            .gap(px(10.))
+            .gap(px(8.))
             .text_color(ink(0.62))
-            .child(Island::moving_mark(self.ticks as f32 * 0.36))
+            .child(circle.with_transformation(turn))
             .child(t!("bar.answering"))
             .child(div().text_color(ink(0.4)).child(seconds(asked.since.elapsed())))
+            .child(
+                div()
+                    .id("stop-waiting")
+                    .ml(px(4.))
+                    .text_color(ink(0.94))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child(t!("test.stop"))
+                    .on_click(cx.listener(|this, _, window, cx| this.stop_answer(window, cx))),
+            )
     }
 
     fn failure(&self, failure: &Failure, cx: &mut Context<Self>) -> impl IntoElement {
@@ -540,263 +640,491 @@ impl Control {
             )))
     }
 
-    /// The box under the conversation: the field, or the voice.
-    fn composer(&self, ears: Option<&Ears>, waits: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The box under the conversation: the field, or the voice. One line of controls
+    /// under both, so that it keeps its height.
+    fn composer(
+        &self,
+        ears: Option<&Ears>,
+        waits: bool,
+        note: Option<&'static str>,
+        room: (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let inside = match ears {
             Some(ears) => self.listening(ears, cx).into_any_element(),
-            None => self.typing(waits, cx).into_any_element(),
+            None => self.typing(waits, room.0 < 460., cx).into_any_element(),
         };
-        let alone = self.island.upgrade().is_some_and(|island| island.read(cx).ends_alone());
-        let hint = match ears {
-            Some(ears) if !ears.heard.is_empty() => Some(ears.heard.clone()),
-            Some(ears) if ears.live && ears.transcribing.is_none() && alone => Some(t!("talk.on_silence").into()),
-            Some(_) => None,
-            None => self.chat.problem.clone(),
-        };
-        let wrong = ears.is_none();
-        div().w_full().px(px(16.)).child(
-            div()
-                .relative()
-                .w_full()
-                .max_w(px(COMPOSER))
-                .mx_auto()
-                .children(hint.map(|hint| {
-                    div().absolute().bottom(relative(1.)).mb(px(10.)).w_full().flex().justify_center().child(
-                        Self::quiet(hint)
-                            .max_w_full()
-                            .px(px(12.))
-                            .py(px(5.))
-                            .rounded(px(9.))
-                            .bg(rgba(0x1b1b20f5))
-                            .when(wrong, |s| s.text_color(rgb(color::WARNING))),
-                    )
-                }))
-                .children(self.chat.picking.then(|| self.picker(cx)))
-                .child(
-                    div()
-                        .min_h(px(104.))
-                        .flex()
-                        .flex_col()
-                        .rounded(px(22.))
-                        .bg(rgba(0x26262cd9))
-                        .border_1()
-                        .border_color(ink(0.13))
-                        .child(inside),
-                ),
-        )
+        let problem = self.chat.problem.clone().or(note.map(String::from)).filter(|_| ears.is_none());
+        div()
+            .relative()
+            .w_full()
+            .children(problem.map(|problem| {
+                let problem = Self::quiet(problem).text_color(rgb(color::WARNING));
+                div().px(px(4.)).pb(px(8.)).child(problem)
+            }))
+            .children(self.chat.picking.map(|tab| self.picker(tab, room, cx)))
+            .child(
+                div()
+                    .min_h(px(106.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(16.))
+                    .bg(rgba(color::RAISED))
+                    .border_1()
+                    .border_color(rgba(color::BORDER))
+                    .child(inside),
+            )
+            .into_any_element()
     }
 
-    fn typing(&self, waits: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Round and white, at the end of the line: send, stop or speak.
+    fn round(inside: impl IntoElement) -> Stateful<Div> {
+        div()
+            .id("main")
+            .size(px(32.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(rgb(color::FOREGROUND))
+            .hover(|s| s.bg(rgb(0xffffff)))
+            .child(inside)
+    }
+
+    fn square() -> Div {
+        div().size(px(10.)).rounded(px(2.5)).bg(rgb(color::BACKGROUND))
+    }
+
+    /// A chip of the line.
+    fn control(id: &'static str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(28.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(color::BORDER))
+            .text_size(px(12.5))
+            .text_color(ink(0.92))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(color::SECONDARY)))
+    }
+
+    fn typing(&self, waits: bool, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let asking = self.island.upgrade().map(|island| island.read(cx).asking());
         let typed = !self.chat.question.read(cx).value().trim().is_empty();
-        let chip = |id: &'static str| {
-            div()
-                .id(id)
-                .h(px(34.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(7.))
-                .rounded_full()
-                .text_color(ink(0.8))
-                .cursor_pointer()
-                .hover(|s| s.bg(ink(HOVER)))
-        };
         let model = asking.as_ref().map(|asking| {
             let name = asking.name();
-            chip("model")
+            let name = if name.is_empty() { t!("assistant.who").to_string() } else { short(&name).to_string() };
+            let effort = asking.effort_name();
+            Self::control("model")
                 .min_w_0()
-                .when(self.chat.picking, |s| s.bg(ink(HOVER)))
-                .child(
-                    div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(if name.is_empty() {
-                        t!("assistant.who").to_string()
-                    } else {
-                        name
-                    }),
-                )
-                .child(div().flex_none().text_color(ink(DETAIL)).child(asking.effort_name()))
-                .child(svg().path(ICON_OPEN).flex_none().size(px(13.)).text_color(ink(DETAIL)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.chat.picking = !this.chat.picking;
-                    this.chat.problem = None;
-                    if this.chat.picking {
-                        let _ = this.island.update(cx, |island, cx| island.look_for_assistants(cx));
-                    }
-                    cx.notify();
-                }))
+                .when(self.chat.picking.is_some(), |s| s.bg(rgba(color::SECONDARY)))
+                .children(asking.who.map(|at| logo(ASSISTANTS[at].id, 15.)))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                .when(!effort.is_empty(), |s| s.child(div().flex_none().text_color(ink(DETAIL)).child(effort)))
+                .children((!asking.speed.is_empty()).then(|| Self::zap(13.)))
+                .child(svg().path("icons/chevron-down.svg").flex_none().size(px(12.)).text_color(ink(DETAIL)))
+                .on_click(cx.listener(|this, _, window, cx| this.open_picker(window, cx)))
         });
         let web = asking.as_ref().filter(|asking| asking.can_search()).map(|asking| {
             let on = asking.web;
-            let tint = if on { rgb(color::ACCENT) } else { ink(DETAIL) };
-            chip("web-chip")
+            let tint = if on { rgb(color::ACCENT) } else { ink(0.6) };
+            Self::control("web-chip")
                 .flex_none()
-                .when(!on, |s| s.text_color(ink(DETAIL)))
-                .child(svg().path(ICON_GLOBE).size(px(14.)).text_color(tint))
-                .child(if on { div().child("Web") } else { div().line_through().child("Web") })
+                .text_color(ink(if on { 0.92 } else { 0.6 }))
+                .when(!on, |s| s.border_color(rgba(0)))
+                .child(svg().path(ICON_GLOBE).size(px(15.)).text_color(tint))
+                .when(!narrow, |s| s.child("Web"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let _ = this.island.update(cx, |island, _| island.set_web(!on));
                     cx.notify();
                 }))
         });
-        let main = div()
-            .id("main")
-            .h(px(38.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .pl(px(15.))
-            .pr(px(17.))
-            .rounded_full()
-            .bg(if waits { ink(0.1) } else { rgba(0x169ad82e) })
-            .font_weight(FontWeight::SEMIBOLD)
-            .cursor_pointer()
-            .hover(move |s| s.bg(if waits { ink(0.16) } else { rgba(0x169ad84d) }));
+        let dark = |icon: &'static str| svg().path(icon).size(px(16.)).text_color(rgb(color::BACKGROUND));
         let main = match (waits, typed) {
-            (true, _) => main
-                .child(div().size(px(11.)).rounded(px(3.)).bg(ink(1.)))
-                .child(t!("test.stop"))
-                .on_click(cx.listener(|this, _, window, cx| this.stop_answer(window, cx))),
-            (_, true) => main
-                .child(svg().path(ICON_SEND).size(px(15.)).text_color(rgb(color::ACCENT)))
-                .child(t!("send.now"))
+            (true, _) => {
+                Self::round(Self::square()).on_click(cx.listener(|this, _, window, cx| this.stop_answer(window, cx)))
+            }
+            (_, true) => Self::round(dark(ICON_SEND))
                 .on_click(cx.listener(|this, _, window, cx| this.submit_question(window, cx))),
-            _ => main
-                .child(Island::mark(color::ACCENT))
-                .child(t!("talk.speak"))
-                .on_click(cx.listener(|this, _, _, cx| this.speak(cx))),
+            _ => Self::round(dark("icons/mic.svg")).on_click(cx.listener(|this, _, _, cx| this.speak(cx))),
         };
+        let field = Textarea::new(&self.chat.question).appearance(false).text_size(px(14.));
         div()
             .flex_1()
             .flex()
             .flex_col()
             .justify_between()
-            .gap(px(6.))
+            .child(div().px(px(4.)).pt(px(6.)).text_size(px(14.)).child(field))
             .child(
                 div()
-                    .px(px(10.))
-                    .pt(px(9.))
-                    .text_size(px(15.))
-                    .child(Textarea::new(&self.chat.question).appearance(false).text_size(px(15.))),
-            )
-            .child(
-                div()
-                    .px(px(8.))
-                    .pb(px(8.))
+                    .pl(px(8.))
+                    .pr(px(9.))
+                    .pb(px(9.))
                     .flex()
                     .items_center()
-                    .gap(px(2.))
+                    .gap(px(4.))
                     .children(model)
                     .children(web)
                     .child(div().flex_1())
-                    .child(main),
+                    .child(div().flex_none().pl(px(4.)).child(main)),
             )
     }
 
-    fn listening(&self, ears: &Ears, cx: &mut Context<Self>) -> impl IntoElement {
-        let round = |id: &'static str| {
-            div()
-                .id(id)
-                .size(px(40.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .cursor_pointer()
-                .hover(|s| s.bg(ink(0.16)))
+    fn listening(&self, ears: &Ears, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let alone = self.island.upgrade().is_some_and(|island| island.read(cx).ends_alone());
+        let says = match &ears.transcribing {
+            Some(by) => by.map_or(t!("bar.transcribing").to_string(), |name| t!("bar.transcribing_by", name = name)),
+            None if !ears.live => t!("bar.starting").into(),
+            None if !ears.heard.is_empty() => ears.heard.clone(),
+            None if alone => t!("talk.on_silence").into(),
+            None => t!("bar.listening").into(),
         };
-        let middle = div().flex_1().min_w_0().h(px(66.)).flex().items_center().justify_center().overflow_hidden();
-        let middle = match &ears.transcribing {
-            Some(by) => middle
-                .gap(px(10.))
-                .text_color(ink(0.7))
-                .child(Island::moving_mark(self.ticks as f32 * 0.36))
-                .child(by.map_or(t!("bar.transcribing").to_string(), |name| t!("bar.transcribing_by", name = name))),
-            // No bars before the sound: they would say "speak now".
-            None if !ears.live => middle.text_color(ink(0.6)).child(t!("bar.starting")),
-            None => middle.justify_end().gap(px(3.)).children(self.chat.wave.iter().map(|level| {
-                div().w(px(3.)).flex_none().h(px(4. + level * 58.)).rounded_full().bg(rgb(color::ACCENT))
-            })),
-        };
-        let stop = round("stop").bg(ink(0.12)).child(div().size(px(13.)).rounded(px(3.)).bg(ink(1.))).on_click(
-            cx.listener(|this, _, _, cx| {
+        let sound = div().h(px(52.)).mx(px(16.)).mt(px(6.)).flex().items_center().overflow_hidden();
+        // No bars before the sound, nor after: they would say "speak now".
+        let sound =
+            if ears.live && ears.transcribing.is_none() {
+                sound.justify_end().gap(px(3.)).children(self.chat.wave.iter().map(|level| {
+                    div().w(px(3.)).flex_none().h(px(3. + level * 42.)).rounded_full().bg(rgb(color::ACCENT))
+                }))
+            } else {
+                sound.child(Island::moving_mark(self.ticks as f32 * 0.36))
+            };
+        let stop = ears.transcribing.is_none().then(|| {
+            Self::round(Self::square()).on_click(cx.listener(|this, _, _, cx| {
                 let _ = this.island.update(cx, |island, cx| island.stop_for_window(cx));
                 cx.notify();
-            }),
-        );
-        div()
-            .flex_1()
-            .px(px(18.))
-            .flex()
-            .items_center()
-            .gap(px(20.))
-            .child(
-                round("cancel")
-                    .child(svg().path(ICON_X).size(px(17.)).text_color(ink(0.75)))
-                    .on_click(cx.listener(|this, _, _, cx| this.stop_listening(cx))),
-            )
-            .child(middle)
-            .child(if ears.transcribing.is_none() {
-                stop.into_any_element()
-            } else {
-                // The text stays in the middle.
-                div().size(px(40.)).flex_none().into_any_element()
-            })
+            }))
+        });
+        let cancel = Self::control("cancel")
+            .flex_none()
+            .child(svg().path(ICON_X).size(px(15.)).text_color(ink(0.7)))
+            .on_click(cx.listener(|this, _, _, cx| this.stop_listening(cx)));
+        let says = div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(says);
+        div().flex_1().flex().flex_col().justify_between().child(sound).child(
+            div()
+                .h(px(41.))
+                .pl(px(8.))
+                .pr(px(9.))
+                .pb(px(9.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_color(ink(0.55))
+                .child(cancel)
+                .child(says)
+                .children(stop),
+        )
     }
 
-    /// The same choices as in the settings, where the question is asked.
-    fn picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lines = self
-            .who_answers(cx)
-            .into_iter()
-            .enumerate()
-            .map(|(at, line)| div().when(at > 0, |s| s.border_t_1().border_color(ink(HAIRLINE))).child(line));
+    // ---------------------------------------------------------------- who answers
+
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat.picking.is_some() || self.chat.picked_at.elapsed() < Duration::from_millis(250) {
+            self.chat.picking = None;
+            cx.notify();
+            return;
+        }
+        let Some(island) = self.island.upgrade() else { return };
+        let asking = island.read(cx).asking();
+        self.chat.problem = None;
+        self.chat.picking = asking.who.or_else(|| Self::assistants_there(None).into_iter().next()).or(Some(0));
+        self.chat.search.update(cx, |search, cx| search.set_value("", window, cx));
+        let handle = self.chat.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        island.update(cx, |island, cx| island.look_for_assistants(cx));
+        cx.notify();
+    }
+
+    /// Those that are installed or have a key, and the chosen one in any case.
+    fn assistants_there(chosen: Option<usize>) -> Vec<usize> {
+        let found = agent::found();
+        let there = |at: &usize| found.get(*at).is_some_and(|f| f.state != State::Absent);
+        (0..ASSISTANTS.len()).filter(|at| chosen == Some(*at) || there(at)).collect()
+    }
+
+    /// The models to show, and whose they are: the assistant's in sight, or all of them
+    /// once something is typed.
+    fn offered(&self, cx: &App) -> Vec<(usize, Model)> {
+        let Some(tab) = self.chat.picking else { return vec![] };
+        let found = agent::found();
+        let ready = |at: &usize| found.get(*at).is_some_and(|f| f.state == State::Ready);
+        let models = |at: usize| found.get(at).map(|f| f.models.clone()).unwrap_or_default();
+        let typed = self.chat.search.read(cx).value().trim().to_lowercase();
+        if typed.is_empty() {
+            let models = if ready(&tab) { models(tab) } else { vec![] };
+            return models.into_iter().map(|model| (tab, model)).collect();
+        }
+        let mut all = Vec::new();
+        for at in (0..ASSISTANTS.len()).filter(ready) {
+            for model in models(at) {
+                let words = format!("{} {} {}", ASSISTANTS[at].name(), model.name, agent::group_name(&model.group));
+                if typed.split_whitespace().all(|word| words.to_lowercase().contains(word)) {
+                    all.push((at, model));
+                }
+            }
+        }
+        all
+    }
+
+    fn pick_model(&mut self, who: usize, model: String, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.island.update(cx, |island, cx| {
+            island.apply(Action::Assistant(Some(who)));
+            island.apply(Action::Model(model));
+            cx.notify();
+        });
+        // Its efforts and speeds are beside the list: it stays open when there is a choice.
+        let more = self.island.upgrade().is_some_and(|island| {
+            let asking = island.read(cx).asking();
+            asking.efforts().len() > 1 || !asking.speeds().is_empty()
+        });
+        self.chat.picking = more.then_some(who);
+        self.focus_question(window, cx);
+        cx.notify();
+    }
+
+    fn picker(&self, tab: usize, room: (f32, f32), cx: &mut Context<Self>) -> AnyElement {
+        let (width, height) = (PICKER.0.min(room.0), PICKER.1.min(room.1).max(200.));
+        let searching = !self.chat.search.read(cx).value().trim().is_empty();
+        let head =
+            || div().h(px(40.)).flex_none().px(px(12.)).flex().items_center().border_b_1().border_color(ink(0.08));
+        let search = head()
+            .child(svg().path("icons/search.svg").flex_none().size(px(14.)).text_color(ink(0.45)))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.chat.search).appearance(false)));
+        let lines = self.model_lines(cx);
+        let ready = agent::found().get(tab).is_some_and(|f| f.state == State::Ready);
+        let says = match ready {
+            _ if searching && lines.is_empty() => t!("picker.nothing").to_string(),
+            true => ASSISTANTS[tab].says(),
+            false => t!("assistant.unavailable", name = ASSISTANTS[tab].name()),
+        };
+        let scroll = |id: &'static str| div().id(id).flex_1().min_h_0().overflow_y_scroll().p(px(6.)).flex().flex_col();
+        let list = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(ink(0.08))
+            .child(search)
+            .child(scroll("offered").gap(px(1.)).children(lines))
+            .child(
+                div().flex_none().px(px(12.)).py(px(8.)).border_t_1().border_color(ink(0.08)).child(Self::quiet(says)),
+            );
+        // The efforts are of the model in use, which may not be one of those in sight.
+        let asking = self.island.upgrade().map(|island| island.read(cx).asking());
+        let whose = asking.and_then(|asking| Some((asking.who?, asking.name()))).map(|(who, name)| {
+            let name = short(&name).to_string();
+            let name = div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name);
+            let line = div().min_w_0().flex().items_center().gap(px(7.)).text_size(px(13.));
+            line.font_weight(FontWeight::MEDIUM).child(logo(ASSISTANTS[who].id, 14.)).child(name)
+        });
+        let efforts = div()
+            .w(px(if width < 480. { 124. } else { 176. }))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(ink(0.03))
+            .border_l_1()
+            .border_color(ink(0.08))
+            .child(head().gap(px(7.)).children(whose))
+            .child(scroll("efforts").gap(px(1.)).children(self.effort_lines(cx)).children(self.speed_lines(cx)));
+        let rail = scroll("rail").flex_none().w(px(RAIL)).h_full().gap(px(2.)).children(self.rail(tab, cx));
         deferred(
             div()
                 .id("picker")
                 .occlude()
                 .absolute()
                 .left_0()
-                .right_0()
                 .bottom(relative(1.))
                 .mb(px(8.))
-                .max_h(px(380.))
-                .overflow_y_scroll()
-                .rounded(px(14.))
-                .bg(rgb(0x222227))
+                .w(px(width))
+                .h(px(height))
+                .flex()
+                .overflow_hidden()
+                .rounded(px(12.))
+                .bg(rgb(POPUP))
                 .border_1()
-                .border_color(ink(0.14))
+                .border_color(ink(0.12))
                 .shadow_lg()
-                .children(lines),
+                .child(rail)
+                .child(list)
+                .child(efforts)
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    (this.chat.picking, this.chat.picked_at) = (None, Instant::now());
+                    cx.notify();
+                })),
         )
+        .into_any_element()
+    }
+
+    /// The marks of the assistants that are there.
+    fn rail(&self, tab: usize, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let found = agent::found();
+        let ready = |at: usize| found.get(at).is_some_and(|f| f.state == State::Ready);
+        let who = self.island.upgrade().and_then(|island| island.read(cx).asking().who);
+        let button = |at: usize| {
+            let here = tab == at;
+            div()
+                .id(("who", at))
+                .size(px(36.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .when(!ready(at), |s| s.opacity(0.4))
+                .when(here, |s| s.bg(ink(0.12)))
+                .when(!here, |s| s.hover(|s| s.bg(ink(0.07))))
+                .relative()
+                .child(logo(ASSISTANTS[at].id, 19.))
+                // The same maker may answer with an account or with a key.
+                .children(ASSISTANTS[at].by_key().then(|| {
+                    let key = svg().path("icons/key-round.svg").size(px(9.)).text_color(ink(0.9));
+                    let badge = div().absolute().right(px(3.)).bottom(px(3.)).size(px(13.)).rounded_full();
+                    badge.bg(rgb(0x3a3a40)).flex().items_center().justify_center().child(key)
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.chat.picking = Some(at);
+                    this.chat.search.update(cx, |search, cx| search.set_value("", window, cx));
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+        Self::assistants_there(who).into_iter().map(button).collect()
+    }
+
+    fn model_lines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else { return vec![] };
+        let line = |(at, (who, model)): (usize, (usize, Model))| {
+            let here = model.id == asking.model && asking.who == Some(who);
+            let group = agent::group_name(&model.group);
+            let name = short(&model.name).to_string();
+            Self::picker_line(("offered", at))
+                .child(logo(ASSISTANTS[who].id, 15.))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                .children(here.then(Self::check))
+                .child(div().flex_1())
+                .when(!group.is_empty(), |s| {
+                    s.child(div().flex_none().text_size(px(11.5)).text_color(ink(0.4)).child(group))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_model(who, model.id.clone(), window, cx)))
+                .into_any_element()
+        };
+        self.offered(cx).into_iter().take(MAX_MODELS).enumerate().map(line).collect()
+    }
+
+    fn effort_lines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else { return vec![] };
+        let efforts = asking.efforts();
+        if efforts.is_empty() {
+            return vec![Self::quiet(t!("picker.no_effort")).px(px(8.)).py(px(6.)).into_any_element()];
+        }
+        let line = |one: &'static agent::Effort| {
+            Self::picker_line(one.id)
+                .child(div().flex_1().min_w_0().child(one.name()))
+                .children((one.id == asking.effort).then(Self::check))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let _ = this.island.update(cx, |island, cx| {
+                        island.apply(Action::Effort(one.id));
+                        cx.notify();
+                    });
+                    this.chat.picking = None;
+                    this.focus_question(window, cx);
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+        let title = Self::quiet(t!("window.effort")).flex_none().px(px(8.)).pt(px(2.)).pb(px(2.));
+        std::iter::once(title.into_any_element()).chain(efforts.into_iter().map(line)).collect()
+    }
+
+    /// Faster, and what it costs: before the click, not after.
+    fn speed_lines(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(asking) = self.island.upgrade().map(|island| island.read(cx).asking()) else { return vec![] };
+        let (Some(who), speeds) = (asking.who, asking.speeds()) else { return vec![] };
+        if speeds.is_empty() {
+            return vec![];
+        }
+        let line = |speed: &'static str| {
+            let fast = !speed.is_empty();
+            Self::picker_line(ElementId::Name(format!("speed-{speed}").into()))
+                .children(fast.then(|| Self::zap(13.)))
+                .child(div().flex_1().min_w_0().child(agent::speed_name(speed)))
+                .children((speed == asking.speed).then(Self::check))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let _ = this.island.update(cx, |island, cx| {
+                        island.apply(Action::Speed(speed));
+                        cx.notify();
+                    });
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+        let title = Self::quiet(t!("speed.title")).px(px(8.)).pb(px(2.));
+        let title = div().flex_none().mt(px(6.)).pt(px(8.)).border_t_1().border_color(ink(0.08)).child(title);
+        let price = Self::quiet(ASSISTANTS[who].speed_says()).flex_none().px(px(8.)).pt(px(4.)).text_size(px(11.5));
+        let price = price.line_height(px(16.));
+        let lines = std::iter::once("").chain(speeds).map(line);
+        std::iter::once(title.into_any_element()).chain(lines).chain([price.into_any_element()]).collect()
+    }
+
+    /// Speed is paid for: its mark has the colour of a warning.
+    fn zap(size: f32) -> Svg {
+        svg().path(ICON_FAST).flex_none().size(px(size)).text_color(rgb(color::WARNING))
+    }
+
+    fn check() -> Svg {
+        svg().path("icons/check.svg").flex_none().size(px(14.)).text_color(ink(1.))
+    }
+
+    fn picker_line(id: impl Into<ElementId>) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(32.))
+            .flex_none()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink(0.09)))
     }
 }
 
-/// What goes between two spaces, in pieces: text, or code between backticks. `None`
-/// for a line without code.
-fn words(line: &str) -> Option<Vec<Vec<(String, bool)>>> {
-    let parts: Vec<&str> = line.split('`').collect();
-    if parts.len() < 3 || parts.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut words: Vec<Vec<(String, bool)>> = vec![vec![]];
-    for (at, part) in parts.into_iter().enumerate() {
-        if at % 2 == 1 {
-            words.last_mut()?.push((part.to_string(), true));
-            continue;
-        }
-        for (n, piece) in part.split(' ').enumerate() {
-            if n > 0 {
-                words.push(vec![]);
-            }
-            if !piece.is_empty() {
-                words.last_mut()?.push((piece.to_string(), false));
-            }
-        }
-    }
-    words.retain(|word| !word.is_empty());
-    Some(words)
+/// The mark of an assistant, by its id. A key or a server has a plain icon.
+fn logo(id: &str, size: f32) -> Svg {
+    let (path, tint) = match id {
+        "claude" => ("logos/claude.svg", rgb(0xd97757)),
+        "codex" | "openai" => ("logos/openai.svg", ink(0.95)),
+        "grok" => ("logos/grok.svg", ink(0.95)),
+        "opencode" => ("logos/opencode.svg", ink(0.95)),
+        "serveur" => ("icons/server.svg", ink(0.8)),
+        _ => ("icons/key-round.svg", ink(0.8)),
+    };
+    svg().path(path).flex_none().size(px(size)).text_color(tint)
+}
+
+/// An answer only remembers the name of its model.
+fn logo_of_model(name: &str) -> Option<&'static str> {
+    let makers = [("Claude", "claude"), ("GPT", "openai"), ("Grok", "grok")];
+    makers.into_iter().find_map(|(start, id)| name.starts_with(start).then_some(id))
+}
+
+/// Next to its mark, « Claude Opus 5.5 » is « Opus 5.5 ».
+fn short(name: &str) -> &str {
+    name.strip_prefix("Claude ").unwrap_or(name)
 }
 
 /// « git-scm.com » for a page of that site.
@@ -879,16 +1207,12 @@ pub fn demo_talks(demo: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{site, words};
+    use super::{logo_of_model, short, site};
 
     #[test]
-    fn a_command_stays_whole_with_its_full_stop() {
-        let piece = |text: &str, code| (text.to_string(), code);
-        let cut = words("Lance `git fetch`, puis `ls`.").unwrap();
-        assert_eq!(cut[0], [piece("Lance", false)]);
-        assert_eq!(cut[1], [piece("git fetch", true), piece(",", false)]);
-        assert_eq!(cut[3], [piece("ls", true), piece(".", false)]);
-        assert!(words("Aucun code ici.").is_none() && words("Un ` tout seul").is_none());
+    fn a_model_is_known_by_its_mark() {
+        assert_eq!((short("Claude Opus 5.5"), logo_of_model("Claude Opus 5.5")), ("Opus 5.5", Some("claude")));
+        assert_eq!((short("Gemma"), logo_of_model("Gemma")), ("Gemma", None));
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub struct Places {
     pub bar: Option<(i32, i32)>,
     /// Left, top, width and height of the window, in logical pixels.
     pub window: Option<[f32; 4]>,
+    /// The side of the window was closed.
+    pub side_closed: bool,
 }
 
 static WRITING: Mutex<()> = Mutex::new(());

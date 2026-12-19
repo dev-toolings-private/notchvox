@@ -9,7 +9,7 @@
 //! - settings in groups, split by hairlines.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -44,14 +44,21 @@ const TITLE_H: f32 = 40.0;
 /// More choices than this do not fit side by side: they unfold from a button.
 const FEW: usize = 6;
 
-/// Tints over the blurred desktop (RGBA). The side lets more of it through than
-/// the page, which is there to be read.
-const SIDE: u32 = 0x1c1c21d0;
-const PAGE: u32 = 0x0f0f12e0;
+/// The smoked glass of the bar's panel, over the desktop that Windows blurs. One piece
+/// from edge to edge, lighter at the top. Less see-through than the bar: it is there to
+/// be read.
+const GLASS_TOP: u32 = 0x2a2831e8;
+const GLASS: u32 = 0x18171ef0;
+/// The side is the same glass, in the shade.
+const SHADE: u32 = 0x00000033;
+/// Over the page, nothing may show through.
+const SIDE_ALONE: u32 = 0x211f28;
+/// The time the side takes to open or close.
+const SLIDE: Duration = Duration::from_millis(200);
 
 /// Text, icons, edges and fills are all this one colour, more or less strong.
 fn ink(strength: f32) -> Rgba {
-    Rgba { a: strength, ..rgb(0xebebeb) }
+    Rgba { a: strength, ..rgb(color::FOREGROUND) }
 }
 /// The strengths that come back: details, edges, hairlines, hover, a group.
 const DETAIL: f32 = 0.5;
@@ -129,6 +136,10 @@ pub struct Control {
     chat: Chat,
     /// The side is shown over the page, when the window is narrow.
     list_open: bool,
+    /// It is shown beside the page, when the window is wide.
+    side_open: bool,
+    /// When it last began to open or close.
+    side_moved: Option<Instant>,
     /// « Tout effacer » was clicked once.
     erasing_all: bool,
     /// It has the keyboard.
@@ -184,6 +195,8 @@ impl Control {
             ticks: 0,
             chat,
             list_open: false,
+            side_open: !places::read().side_closed,
+            side_moved: None,
             erasing_all: false,
             active: false,
             place: [0.0; 4],
@@ -418,28 +431,6 @@ impl Control {
 
     // ---------------------------------------------------------------- render
 
-    /// The logo, drawn: five bars of sound that make an M.
-    fn logo(side: f32) -> impl IntoElement {
-        let bar = side * 0.092;
-        let bars = [(0.20, 0.60), (0.20, 0.30), (0.39, 0.30), (0.20, 0.30), (0.20, 0.60)];
-        div()
-            .relative()
-            .flex_none()
-            .size(px(side))
-            .rounded(px(side * 0.225))
-            .bg(linear_gradient(180., linear_color_stop(rgb(0x27aeec), 0.), linear_color_stop(rgb(0x0b6ba3), 1.)))
-            .children(bars.into_iter().enumerate().map(|(at, (top, height))| {
-                div()
-                    .absolute()
-                    .left(px(side * (0.15 + 0.152 * at as f32)))
-                    .top(px(side * top))
-                    .w(px(bar))
-                    .h(px(side * height))
-                    .rounded_full()
-                    .bg(gpui_kit::white())
-            }))
-    }
-
     /// Across the page: the place to drag the window by, and Windows' buttons.
     fn title_bar(&self, wide: bool, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let button = |id: &'static str, icon: &'static str, area: WindowControlArea| {
@@ -458,48 +449,107 @@ impl Control {
                 .window_control_area(area)
         };
         let middle = if window.is_maximized() { "icons/window-restore.svg" } else { "icons/window-maximize.svg" };
+        // The side says it when it is there.
+        let beside = wide && self.side_open;
+        let title = match self.page {
+            Page::Talk => self.talk_title(),
+            Page::Settings => t!("bar.settings").to_string(),
+            Page::Diagnostic => t!("window.diagnostic").to_string(),
+        };
+        let title = if title.is_empty() && !beside { "Murmure".to_string() } else { title };
+        let shortcut = |id: &'static str, icon: &'static str, page: Page| {
+            Self::title_button(id, icon).on_click(cx.listener(move |this, _, window, cx| match page {
+                Page::Talk => this.show_talk(None, window, cx),
+                page => this.show(page, cx),
+            }))
+        };
+        let shortcuts = (!beside).then(|| {
+            div()
+                .h_full()
+                .pr(px(6.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(2.))
+                .child(shortcut("new", "icons/square-pen.svg", Page::Talk))
+                .child(shortcut("settings", "icons/settings-2.svg", Page::Settings))
+        });
         div()
             .h(px(TITLE_H))
             .flex_none()
             .flex()
-            .children((!wide).then(|| {
-                div().h_full().pl(px(8.)).flex().flex_none().items_center().child(
-                    div()
-                        .id("list")
-                        .size(px(30.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(7.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(ink(HOVER)))
-                        .child(svg().path("icons/panel-left.svg").size(px(16.)).text_color(ink(0.7)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.list_open = !this.list_open;
-                            cx.notify();
-                        })),
-                )
-            }))
+            .children(
+                (!beside)
+                    .then(|| div().h_full().pl(px(8.)).flex().flex_none().items_center().child(self.side_button(cx))),
+            )
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .h_full()
-                    .pl(px(8.))
+                    .pl(px(if beside { 20. } else { 8. }))
                     .flex()
                     .items_center()
                     .gap(px(9.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .children((!wide).then(|| Self::logo(18.)))
-                    .children((!wide).then_some("Murmure"))
+                    .text_size(px(12.5))
+                    .text_color(ink(0.66))
+                    .children((!beside).then(|| Island::mark(color::MUTED_FG)))
+                    .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                     .window_control_area(WindowControlArea::Drag),
             )
+            .children(shortcuts)
             .child(button("minimize", "icons/window-minimize.svg", WindowControlArea::Min))
             .child(button("maximize", middle, WindowControlArea::Max))
             .child(button("close", "icons/window-close.svg", WindowControlArea::Close))
     }
 
+    fn title_button(id: &'static str, icon: &'static str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(px(30.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .hover(|s| s.bg(ink(0.08)))
+            .child(svg().path(icon).size(px(16.)).text_color(ink(0.66)))
+    }
+
+    /// At the same place whether the side is open or not.
+    fn side_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        Self::title_button("side", "icons/panel-left.svg")
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_side(window, cx)))
+    }
+
+    fn is_wide(window: &Window) -> bool {
+        f32::from(window.viewport_size().width) >= WIDE
+    }
+
+    fn toggle_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::is_wide(window) {
+            self.side_open = !self.side_open;
+            let closed = !self.side_open;
+            std::thread::spawn(move || places::change(|places| places.side_closed = closed));
+        } else {
+            self.list_open = !self.list_open;
+        }
+        self.side_moved = (!cx.reduce_motion()).then(Instant::now);
+        cx.notify();
+    }
+
+    /// How much of the side is out, from 0 to 1.
+    fn side_out(&self, wide: bool) -> f32 {
+        let open = if wide { self.side_open } else { self.list_open };
+        let time = self.side_moved.map_or(1.0, |at| at.elapsed().as_secs_f32() / SLIDE.as_secs_f32()).min(1.0);
+        // Fast, then gently to its place.
+        let gone = (1.0 - time).powi(4);
+        if open { 1.0 - gone } else { gone }
+    }
+
     fn side(&self, wide: bool, cx: &mut Context<Self>) -> Div {
-        let talks = self.talk_list(cx);
+        let (talks, closer) = (self.talk_list(cx), self.side_button(cx));
         let item = |name: &'static str, icon: &'static str, page: Page| {
             let here = self.page == page && (page != Page::Talk || self.chat.is_new());
             div()
@@ -524,15 +574,26 @@ impl Control {
         };
         let brand = div()
             .h(px(TITLE_H))
-            .px(px(10.))
+            // The button stays where it is when the side closes.
+            .ml(px(-2.))
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(9.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(Self::logo(18.))
-            .child("Murmure")
-            .window_control_area(WindowControlArea::Drag);
+            .gap(px(8.))
+            .child(closer)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .text_size(px(12.5))
+                    .text_color(ink(0.66))
+                    .child(Island::mark(color::MUTED_FG))
+                    .child("Murmure")
+                    .window_control_area(WindowControlArea::Drag),
+            );
         div()
             .w(px(SIDE_W))
             .flex_none()
@@ -541,13 +602,13 @@ impl Control {
             .pb(px(10.))
             .flex()
             .flex_col()
-            // Over the page, nothing may show through.
-            .bg(if wide { rgba(SIDE) } else { rgb(0x1c1c21) })
+            .bg(if wide { rgba(SHADE) } else { rgb(SIDE_ALONE) })
             .border_r_1()
             .border_color(ink(HAIRLINE))
             .children(wide.then_some(brand))
             .child(div().h(px(6.)).flex_none())
             .child(item(t!("talk.new"), "icons/square-pen.svg", Page::Talk))
+            .child(self.find_field())
             .child(talks)
             .child(div().h(px(8.)).flex_none())
             .child(item(t!("bar.settings"), "icons/settings-2.svg", Page::Settings))
@@ -1327,22 +1388,28 @@ impl Control {
 impl Render for Control {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let full = f32::from(window.viewport_size().width);
-        let wide = full >= WIDE;
+        let wide = Self::is_wide(window);
+        let out = self.side_out(wide);
+        if self.side_moved.is_some_and(|at| at.elapsed() < SLIDE) {
+            window.request_animation_frame();
+        }
         let sheet = |id: &'static str, page: Div| {
             let page = div().w_full().max_w(px(PAGE_W + 56.)).mx_auto().px(px(28.)).pt(px(6.)).pb(px(36.)).child(page);
             div().id(id).flex_1().min_h_0().overflow_y_scroll().child(page).into_any_element()
         };
         let page = match self.page {
-            Page::Talk => self.talk_page(if wide { full - SIDE_W } else { full }, cx),
+            Page::Talk => self.talk_page(
+                if wide { full - SIDE_W * out } else { full },
+                f32::from(window.viewport_size().height),
+                cx,
+            ),
             Page::Settings => sheet("settings-page", self.settings_page(cx)),
             Page::Diagnostic => sheet("diagnostic-page", self.diagnostic_page(cx)),
         };
-        let over = (!wide && self.list_open).then(|| {
-            let close = cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.list_open = false;
-                cx.notify();
-            });
-            let side = self.side(false, cx).h_auto().absolute().top_0().bottom_0().left_0().occlude();
+        let over = (!wide && out > 0.0).then(|| {
+            let close = cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_side(window, cx));
+            let side =
+                self.side(false, cx).h_auto().absolute().top_0().bottom_0().left(px(SIDE_W * (out - 1.))).occlude();
             deferred(
                 div()
                     .id("over")
@@ -1352,7 +1419,8 @@ impl Render for Control {
                     .bottom_0()
                     .left_0()
                     .right_0()
-                    .bg(rgba(0x00000080))
+                    .overflow_hidden()
+                    .bg(Rgba { a: 0.5 * out, ..rgb(0x000000) })
                     .on_click(close)
                     .child(side),
             )
@@ -1366,21 +1434,21 @@ impl Render for Control {
             .line_height(px(19.))
             .relative()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" {
+                let key = &event.keystroke;
+                if key.key == "escape" {
                     this.leave(window, cx);
+                } else if key.key == "b" && key.modifiers.control && !key.modifiers.shift {
+                    this.toggle_side(window, cx);
                 }
             }))
-            .children(wide.then(|| self.side(true, cx)))
+            .bg(linear_gradient(180., linear_color_stop(rgba(GLASS_TOP), 0.), linear_color_stop(rgba(GLASS), 1.)))
+            .children((wide && out > 0.0).then(|| {
+                // It slides out whole: its lines do not fold while it moves.
+                let side = self.side(true, cx).absolute().top_0().bottom_0().right_0();
+                div().relative().flex_none().h_full().w(px(SIDE_W * out)).overflow_hidden().child(side)
+            }))
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(rgba(PAGE))
-                    .child(self.title_bar(wide, window, cx))
-                    .child(page),
+                div().flex_1().min_w_0().h_full().flex().flex_col().child(self.title_bar(wide, window, cx)).child(page),
             )
             .children(over)
     }

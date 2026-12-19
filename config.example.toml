@@ -42,6 +42,9 @@ assistant = ""
 # line: models = { claude = "claude-opus-5-5", grok = "grok-4.7" }
 models = {}
 efforts = {}
+# "fast" or "ultrafast", for the models that have it. It costs more: Claude bills it on top
+# of your plan, Codex uses up your quota faster.
+speeds = {}
 # Whether they may search the web.
 web = true
 # Keep the conversations on this PC, in conversations.db next to this file. false: the

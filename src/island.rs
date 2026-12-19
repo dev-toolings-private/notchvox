@@ -13,23 +13,24 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::agent::{self, ASSISTANTS, Asking, Conversation, Failure, Reply, SignInRequired, State};
+use crate::answer;
 use crate::audio::{self, Kind, Meter, Microphone};
-use crate::glass::Glass;
 use crate::cloud::{Cloud, PROVIDERS};
 use crate::config::{self, Config};
+use crate::glass::Glass;
 use crate::history::{self, Exchange};
+use crate::i18n;
 use crate::journal;
 use crate::keys;
 use crate::mouse::{self, Mouse};
 use crate::orca::{self, Agent};
 use crate::paste;
 use crate::speech::{self, Speech};
+use crate::t;
 use crate::tray::{Tray, Wish};
 use crate::voice::{self, Mode, Voice};
 use crate::win::Hwnd;
 use crate::window::{self, Control, Page};
-use crate::i18n;
-use crate::t;
 
 /// Smoked glass: dark, slightly blue tints over the blurred desktop, light
 /// veils for what is raised on it, and a single accent.
@@ -161,13 +162,14 @@ const ICON_SETTINGS: &str = "icons/settings-2.svg";
 const ICON_EDIT: &str = "icons/pencil.svg";
 const ICON_SHOW: &str = "icons/eye.svg";
 const ICON_HIDE: &str = "icons/eye-off.svg";
-pub const ICON_OPEN: &str = "icons/chevron-down.svg";
+const ICON_OPEN: &str = "icons/chevron-down.svg";
 pub const ICON_X: &str = "icons/x.svg";
 const ICON_STOP: &str = "icons/square.svg";
 pub const ICON_GLOBE: &str = "icons/globe.svg";
 pub const ICON_SEND: &str = "icons/arrow-up.svg";
 pub const ICON_ALERT: &str = "icons/circle-alert.svg";
 const ICON_WINDOW: &str = "icons/app-window.svg";
+pub const ICON_FAST: &str = "icons/zap.svg";
 pub const ICON_COPY: &str = "icons/copy.svg";
 pub const ICON_PASTE: &str = "icons/corner-down-left.svg";
 
@@ -260,6 +262,8 @@ pub enum Action {
     /// Names of a model and of an effort of that assistant.
     Model(String),
     Effort(&'static str),
+    /// Of `agent::SPEEDS`. Empty for the usual one.
+    Speed(&'static str),
     /// Of the app. Empty for the one of Windows.
     Language(&'static str),
     /// The button that dictates. Empty for none.
@@ -499,16 +503,19 @@ impl Island {
             journal::note("aucun raccourci libre pour dicter");
         }
 
-        let tooltip = dictate.map_or("Murmure".to_string(), |(_, keys)| format!("Murmure : {} pour dicter", keys.join(" + ")));
-        let tray =
-            Tray::new(&tooltip).map_err(|err| journal::note(t!("tray.unavailable", error = err))).ok();
+        let tooltip =
+            dictate.map_or("Murmure".to_string(), |(_, keys)| format!("Murmure : {} pour dicter", keys.join(" + ")));
+        let tray = Tray::new(&tooltip).map_err(|err| journal::note(t!("tray.unavailable", error = err))).ok();
 
         let hwnd = Hwnd::from_window(window);
         if let Some(h) = hwnd {
             h.make_tool_window();
         }
         let glass = hwnd.and_then(|h| {
-            Glass::new(h.hwnd()).map_err(|err| journal::note(format!("effet verre indisponible: {err}"))).ok().map(Rc::new)
+            Glass::new(h.hwnd())
+                .map_err(|err| journal::note(format!("effet verre indisponible: {err}")))
+                .ok()
+                .map(Rc::new)
         });
 
         // ~30 fps pump: hotkey, speech events, mic level, window size.
@@ -775,7 +782,8 @@ impl Island {
             self.writes_in = front.app_name().map(|name| (front, name)).or(self.writes_in.take());
         }
         // The window was closed while it listened.
-        if self.to_window && !self.demo && self.control.as_ref().is_none_or(|(_, control)| control.upgrade().is_none()) {
+        if self.to_window && !self.demo && self.control.as_ref().is_none_or(|(_, control)| control.upgrade().is_none())
+        {
             self.cancel_for_window(cx);
         }
         if std::mem::take(&mut self.untranslated) {
@@ -857,8 +865,7 @@ impl Island {
                     self.to_window = false;
                     self.notice = Some(Notice {
                         since: Instant::now(),
-                        text: t!("speech.blocked")
-                            .into(),
+                        text: t!("speech.blocked").into(),
                         action: Some(NoticeAction::Open(t!("speech.open_settings"), "ms-settings:privacy-speech")),
                     });
                 }
@@ -934,8 +941,8 @@ impl Island {
                     self.pressed = Some(Instant::now());
                     return;
                 }
-                let to_agent = (self.phase == Phase::Typing || self.panel_open())
-                    && self.hwnd.is_some_and(Hwnd::in_front);
+                let to_agent =
+                    (self.phase == Phase::Typing || self.panel_open()) && self.hwnd.is_some_and(Hwnd::in_front);
                 if dictate && !to_agent {
                     self.resume = self.phase;
                     self.start_voice(Mode::Dictation, cx);
@@ -1099,7 +1106,11 @@ impl Island {
     pub fn ears(&self) -> Option<Ears> {
         self.to_window.then(|| Ears {
             live: self.meter.live() || self.demo,
-            level: if self.demo { (self.frame as f32 * 0.9).sin().abs() * (self.frame as f32 * 0.13).sin().abs() } else { self.meter.level() },
+            level: if self.demo {
+                (self.frame as f32 * 0.9).sin().abs() * (self.frame as f32 * 0.13).sin().abs()
+            } else {
+                self.meter.level()
+            },
             heard: self.heard.clone(),
             transcribing: (self.phase == Phase::Thinking).then(|| self.engine()),
         })
@@ -1288,6 +1299,14 @@ impl Island {
                     config.efforts.insert(ASSISTANTS[who].id.into(), effort.into());
                 });
                 self.remember("efforts", self.voice.config().efforts.clone());
+            }
+            Action::Speed(speed) => {
+                let Some(who) = self.asking().who else { return };
+                self.voice.edit(|config| match speed {
+                    "" => _ = config.speeds.remove(ASSISTANTS[who].id),
+                    speed => _ = config.speeds.insert(ASSISTANTS[who].id.into(), speed.into()),
+                });
+                self.remember("speeds", self.voice.config().speeds.clone());
             }
             Action::Language(id) => {
                 i18n::choose(id);
@@ -1816,6 +1835,7 @@ impl Island {
                     let exchange = Exchange { question, reply: reply.clone(), by, voice };
                     let keep = island.voice.config().keep_conversations;
                     history::add(&island.talk, &exchange, conversation.clone(), keep);
+                    island.notice = conversation.note().map(Notice::text);
                     island.conversation = conversation;
                 }
                 island.pending = None;
@@ -1913,9 +1933,9 @@ impl Island {
 
     /// The brand mark: five still bars, as on the resting capsule.
     pub fn mark(fill: u32) -> impl IntoElement {
-        div().flex().items_center().gap(px(2.)).children([4.0, 8.0, 12.0, 8.0, 4.0].map(move |height| {
-            div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))
-        }))
+        div().flex().items_center().gap(px(2.)).children(
+            [4.0, 8.0, 12.0, 8.0, 4.0].map(move |height| div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))),
+        )
     }
 
     /// Puts the blurred glass exactly behind the element this is a child of,
@@ -2030,7 +2050,7 @@ impl Island {
                                 }))
                         }))
                 }))
-                        .into_any_element()
+                .into_any_element()
         })
     }
 
@@ -2128,11 +2148,9 @@ impl Island {
         let auto = Choice {
             title: t!("menu.automatic").into(),
             says: match used {
-                Some(at) => t!(
-                    "microphone.automatic",
-                    name = short_name(&list[at].name),
-                    effect = effect(list[at].kind)
-                ),
+                Some(at) => {
+                    t!("microphone.automatic", name = short_name(&list[at].name), effect = effect(list[at].kind))
+                }
                 None => t!("microphone.none_listed").into(),
             },
             picked: picked.is_none(),
@@ -2159,11 +2177,7 @@ impl Island {
             let (name, has_key, picked) = (provider.name, settings.keys[at], current == Some(provider.id));
             Choice {
                 title: name.into(),
-                says: if has_key {
-                    t!("voice.cloud", name = name)
-                } else {
-                    t!("voice.cloud_needs_key", name = name)
-                },
+                says: if has_key { t!("voice.cloud", name = name) } else { t!("voice.cloud_needs_key", name = name) },
                 picked,
                 in_use: false,
                 dim: !has_key,
@@ -2178,12 +2192,7 @@ impl Island {
         let on = self.voice.server_ready();
         let server = Choice {
             title: t!("server.mine").into(),
-            says: if on {
-                t!("voice.server_on")
-            } else {
-                t!("voice.server_off")
-            }
-            .into(),
+            says: if on { t!("voice.server_on") } else { t!("voice.server_off") }.into(),
             picked: current.is_none(),
             in_use: false,
             dim: !on,
@@ -2256,13 +2265,12 @@ impl Island {
             let microphone = microphones.iter().find(|c| c.in_use).or(microphones.iter().find(|c| c.picked));
             let voice = voice.into_iter().find(|c| c.picked).map_or(String::new(), |c| c.title);
             let none = audio_is_missing(settings);
-            let microphone = if none { t!("menu.none").into() } else { microphone.map_or(String::new(), |c| c.title.clone()) };
+            let microphone =
+                if none { t!("menu.none").into() } else { microphone.map_or(String::new(), |c| c.title.clone()) };
             let answers = asking.who.map_or(t!("menu.nobody").into(), |at| ASSISTANTS[at].name());
             let target = self.target.as_ref().map_or(t!("send.focused_app").into(), Agent::label);
             return menu
-                .children(orca::installed().then(|| {
-                    self.menu_line(t!("send.where"), target, false, Menu::Target, cx)
-                }))
+                .children(orca::installed().then(|| self.menu_line(t!("send.where"), target, false, Menu::Target, cx)))
                 .child(self.menu_line(t!("menu.microphone"), microphone, none, Menu::Microphone, cx))
                 .child(self.menu_line(t!("bar.transcribing"), voice, false, Menu::Voice, cx))
                 .child(self.menu_line(t!("menu.answers"), answers, asking.who.is_none(), Menu::Answers, cx))
@@ -2375,10 +2383,19 @@ impl Island {
             _ => None,
         };
         let aside = match choice.aside {
-            Aside::Text(text) => Some(div().flex_none().text_size(px(12.)).text_color(rgb(color::MUTED_FG)).child(text)),
-            Aside::Project(name) => {
-                Some(div().flex_none().max_w(px(130.)).text_size(px(12.)).text_color(rgb(color::MUTED_FG)).overflow_hidden().text_ellipsis().child(name))
+            Aside::Text(text) => {
+                Some(div().flex_none().text_size(px(12.)).text_color(rgb(color::MUTED_FG)).child(text))
             }
+            Aside::Project(name) => Some(
+                div()
+                    .flex_none()
+                    .max_w(px(130.))
+                    .text_size(px(12.))
+                    .text_color(rgb(color::MUTED_FG))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(name),
+            ),
             _ => None,
         };
         // One mark only: the sentence below tells what « Automatique » settled on.
@@ -2420,8 +2437,7 @@ impl Island {
             says: if found.is_empty() {
                 t!("assistant.looking").into()
             } else if asking.who.is_none() {
-                t!("assistant.nobody")
-                    .into()
+                t!("assistant.nobody").into()
             } else {
                 t!("assistant.automatic", current = current)
             },
@@ -2516,10 +2532,12 @@ impl Island {
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| this.pick(action.clone(), window, cx)))
         });
-        let pills = div().px(px(10.)).pt(px(8.)).pb(px(4.)).flex().flex_wrap().gap(px(2.)).text_size(px(12.)).children(pills);
+        let pills =
+            div().px(px(10.)).pt(px(8.)).pb(px(4.)).flex().flex_wrap().gap(px(2.)).text_size(px(12.)).children(pills);
 
         let mut columns = div().flex().gap(px(8.)).px(px(8.));
-        for (column, (title, choices)) in [t!("window.model"), t!("window.effort")].into_iter().zip(choices).enumerate() {
+        for (column, (title, choices)) in [t!("window.model"), t!("window.effort")].into_iter().zip(choices).enumerate()
+        {
             if choices.is_empty() {
                 continue;
             }
@@ -2538,7 +2556,8 @@ impl Island {
             let mut rows: Vec<AnyElement> = Vec::new();
             let mut group = "";
             for (at, choice) in choices.into_iter().enumerate() {
-                let its = if column == MODEL_COLUMN { asking.models.get(at).map_or("", |m| m.group.as_str()) } else { "" };
+                let its =
+                    if column == MODEL_COLUMN { asking.models.get(at).map_or("", |m| m.group.as_str()) } else { "" };
                 if its != group {
                     group = its;
                     rows.push(heading(agent::group_name(its)).into_any_element());
@@ -2592,14 +2611,20 @@ impl Island {
         };
         let aside = match choice.aside {
             Aside::Nothing | Aside::Project(_) => None,
-            Aside::Text(text) => {
-                Some(div().flex_none().text_size(px(11.5)).text_color(rgb(color::MUTED_FG)).child(text).into_any_element())
-            }
+            Aside::Text(text) => Some(
+                div().flex_none().text_size(px(11.5)).text_color(rgb(color::MUTED_FG)).child(text).into_any_element(),
+            ),
             Aside::EditKey(provider) => Some(
-                Self::icon_button_sized("edit-key", ICON_EDIT, false, 24., cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.enter_key(provider, window, cx);
-                }))
+                Self::icon_button_sized(
+                    "edit-key",
+                    ICON_EDIT,
+                    false,
+                    24.,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.enter_key(provider, window, cx);
+                    }),
+                )
                 .into_any_element(),
             ),
         };
@@ -2617,9 +2642,7 @@ impl Island {
             .text_color(rgb(if choice.dim { color::MUTED_FG } else { color::FOREGROUND }))
             .hover(|s| s.bg(rgba(color::SECONDARY)))
             .child(mark)
-            .child(
-                div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(choice.title),
-            )
+            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(choice.title))
             .children(aside)
             // A press here must not drag the island.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2642,10 +2665,7 @@ impl Island {
     }
 
     /// In the field of a key: shows it, or hides it again.
-    pub fn eye(
-        shown: bool,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
+    pub fn eye(shown: bool, on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
         div()
             .id("eye")
             .size(px(28.))
@@ -2707,9 +2727,9 @@ impl Island {
 
     /// The five bars of the brand mark, small.
     pub fn small_mark(fill: u32) -> impl IntoElement {
-        div().flex().items_center().gap(px(1.5)).children([3.0, 7.0, 11.0, 7.0, 3.0].map(move |height| {
-            div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))
-        }))
+        div().flex().items_center().gap(px(1.5)).children(
+            [3.0, 7.0, 11.0, 7.0, 3.0].map(move |height| div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))),
+        )
     }
 
     /// The idle capsule at progress `p` (0 resting, 1 open). Every property
@@ -2739,17 +2759,10 @@ impl Island {
             // In colour while the microphone is open, even when nobody speaks.
             let fill = if self.meter.is_open() { color::ACCENT } else { color::MUTED_FG };
             shell = shell.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(3.))
-                    .opacity(mark)
-                    .children([4.0, 8.0, 12.0, 8.0, 4.0].map(move |height| {
-                        div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))
-                    })),
+                div().absolute().inset_0().flex().items_center().justify_center().gap(px(3.)).opacity(mark).children(
+                    [4.0, 8.0, 12.0, 8.0, 4.0]
+                        .map(move |height| div().w(px(2.)).h(px(height)).rounded_full().bg(rgb(fill))),
+                ),
             );
         }
         shell.children(self.bar_parts(p, cx)).into_any_element()
@@ -2793,7 +2806,9 @@ impl Island {
             .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx)));
 
         let keys = |shortcut: &Option<(HotKey, &'static [&'static str])>| {
-            shortcut.as_ref().map_or(String::new(), |(_, keys)| keys.iter().map(|key| i18n::key(key)).collect::<Vec<_>>().join(" "))
+            shortcut
+                .as_ref()
+                .map_or(String::new(), |(_, keys)| keys.iter().map(|key| i18n::key(key)).collect::<Vec<_>>().join(" "))
         };
         let (name, keys) = match self.over {
             Some(Part::Ask) => (t!("bar.ask"), keys(&self.ask)),
@@ -2829,9 +2844,7 @@ impl Island {
             .text_size(px(13.))
             .children(about_dictation.then(|| Self::mark(color::ACCENT)))
             .child(div().min_w_0().overflow_hidden().text_ellipsis().font_weight(FontWeight::MEDIUM).child(name))
-            .when(!keys.is_empty(), |s| {
-                s.child(div().text_size(px(12.)).text_color(rgb(color::MUTED_FG)).child(keys))
-            })
+            .when(!keys.is_empty(), |s| s.child(div().text_size(px(12.)).text_color(rgb(color::MUTED_FG)).child(keys)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, over: &bool, _, cx| this.point(Part::Dictate, *over, cx)))
             .on_click(cx.listener(|this, _, _, cx| this.dictate(cx)));
@@ -2856,18 +2869,12 @@ impl Island {
         } else if self.heard.is_empty() {
             middle.child(self.bars(if dictation { color::ACCENT } else { color::FOREGROUND }))
         } else {
-            middle.child(self.live_mark()).child(
-                div().min_w_0().overflow_hidden().whitespace_nowrap().child(tail(&self.heard, 38)),
-            )
+            middle
+                .child(self.live_mark())
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(tail(&self.heard, 38)))
         };
         self.pill(PILL_W)
-            .child(Self::icon_button_sized(
-                "cancel",
-                ICON_X,
-                false,
-                34.,
-                cx.listener(|this, _, _, cx| this.cancel(cx)),
-            ))
+            .child(Self::icon_button_sized("cancel", ICON_X, false, 34., cx.listener(|this, _, _, cx| this.cancel(cx))))
             .child(middle)
             .child(Self::icon_button_sized(
                 "stop",
@@ -2890,13 +2897,7 @@ impl Island {
             line.child(tail(&self.heard, 38))
         };
         self.pill(PILL_W)
-            .child(Self::icon_button_sized(
-                "cancel",
-                ICON_X,
-                false,
-                34.,
-                cx.listener(|this, _, _, cx| this.cancel(cx)),
-            ))
+            .child(Self::icon_button_sized("cancel", ICON_X, false, 34., cx.listener(|this, _, _, cx| this.cancel(cx))))
             .child(
                 div()
                     .flex_1()
@@ -3073,7 +3074,11 @@ impl Island {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(div().text_size(px(14.)).line_height(px(22.)).child(Self::rich(&reply.text, color::FOREGROUND)))
+            .child(div().text_size(px(14.)).line_height(px(22.)).child(answer::view(
+                &format!("bar-{i}"),
+                &reply.text,
+                PANEL_W - 38.,
+            )))
             .children((!reply.sources.is_empty()).then(|| {
                 div().flex().flex_wrap().gap(px(6.)).children(reply.sources.iter().take(6).enumerate().map(
                     |(j, source)| {
@@ -3093,7 +3098,14 @@ impl Island {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(color::SECONDARY)).text_color(rgb(color::FOREGROUND)))
                             .child(svg().path(ICON_GLOBE).flex_none().size(px(11.)).text_color(rgb(color::ACCENT)))
-                            .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(source.title.clone()))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(source.title.clone()),
+                            )
                             .on_click(move |_, _, cx| cx.open_url(&url))
                     },
                 ))
@@ -3270,6 +3282,10 @@ impl Island {
                                 None => t!("assistant.who").to_string(),
                             })
                             .child(div().text_color(rgb(color::MUTED_FG)).child(asking.effort_name()))
+                            // It is paid for: never out of sight.
+                            .children((!asking.speed.is_empty()).then(|| {
+                                svg().path(ICON_FAST).flex_none().size(px(12.)).text_color(rgb(color::WARNING))
+                            }))
                             .child(svg().path(ICON_OPEN).size(px(12.)).text_color(rgb(color::MUTED_FG)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings = None;
@@ -3340,18 +3356,18 @@ impl Island {
         let middle = match &self.settings {
             Some(settings) => self.render_menu(settings, cx).pb(px(10.)).into_any_element(),
             None => div()
-                    .id("turns")
-                    .track_scroll(&self.scroll)
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(18.))
-                    .pt(px(4.))
-                    .pb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(22.))
-                    .children(turns)
-                    .children(self.pending.as_deref().map(|q| Self::bubble(q).flex_none()))
+                .id("turns")
+                .track_scroll(&self.scroll)
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(18.))
+                .pt(px(4.))
+                .pb(px(20.))
+                .flex()
+                .flex_col()
+                .gap(px(22.))
+                .children(turns)
+                .children(self.pending.as_deref().map(|q| Self::bubble(q).flex_none()))
                 .into_any_element(),
         };
 
@@ -3395,20 +3411,22 @@ impl Island {
                     .child("Murmure")
                     .child(div().flex_1())
                     // While an answer is on its way, it is expected here.
-                    .children((self.phase != Phase::Thinking && self.turns.iter().any(|turn| turn.reply.is_ok())).then(|| {
-                        Self::icon_button_sized(
-                            "to-window",
-                            ICON_WINDOW,
-                            false,
-                            28.,
-                            cx.listener(|this, _, _, cx| {
-                                let talk = this.talk.clone();
-                                this.open_window(Page::Talk, Some(talk), cx);
-                                // It goes on there. Here, the next question starts another one.
-                                this.close(cx);
-                            }),
-                        )
-                    }))
+                    .children((self.phase != Phase::Thinking && self.turns.iter().any(|turn| turn.reply.is_ok())).then(
+                        || {
+                            Self::icon_button_sized(
+                                "to-window",
+                                ICON_WINDOW,
+                                false,
+                                28.,
+                                cx.listener(|this, _, _, cx| {
+                                    let talk = this.talk.clone();
+                                    this.open_window(Page::Talk, Some(talk), cx);
+                                    // It goes on there. Here, the next question starts another one.
+                                    this.close(cx);
+                                }),
+                            )
+                        },
+                    ))
                     .child(Self::icon_button_sized(
                         "settings",
                         ICON_SETTINGS,

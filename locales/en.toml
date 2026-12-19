@@ -94,6 +94,10 @@ clear = "Clear"
 copy = "Copy diagnostics"
 copied = "Copied"
 
+[drawing]
+unreadable = "This drawing is malformed. Ask for it again."
+not_opened = "drawing not opened: {error}"
+
 [effort]
 low = "Low"
 low_says = "Answers almost at once."
@@ -220,6 +224,11 @@ clipboard = "clipboard"
 no_app = "no app in the foreground"
 refused = "Windows refused the input"
 
+[picker]
+search = "Search models"
+nothing = "No model by that name."
+no_effort = "Nothing to set for this model."
+
 [privacy]
 app = "Share the name of the active app"
 app_says = "The text adapts to Slack, an email, or code."
@@ -277,6 +286,15 @@ blocked = "Windows blocks dictation while “Online speech recognition” is off
 open_settings = "Open Windows settings"
 nothing = "I didn't hear anything."
 
+[speed]
+refused = "Answered at normal speed: fast mode needs credits, to be turned on in your Claude account."
+title = "Speed"
+normal = "Normal"
+fast = "Fast"
+ultrafast = "Ultrafast"
+claude_says = "Billed on top of your plan, from your Claude credits."
+quota_says = "Uses up your quota faster."
+
 [stay]
 title = "Keep the microphone open after a sentence"
 no = "No"
@@ -293,6 +311,8 @@ cleanup = "Cleanup"
 paste = "Pasting"
 
 [talk]
+find = "Search"
+not_found = "No conversation has these words."
 list = "Conversations"
 new = "New conversation"
 today = "Today"
@@ -302,7 +322,6 @@ start = "What do you want to know?"
 elsewhere = "From another app, press"
 and_speak = "and speak."
 hint = "Type your question, or speak"
-speak = "Speak"
 on_silence = "Your question goes when you stop talking"
 copy = "Copy"
 paste_in = "Paste into {name}"

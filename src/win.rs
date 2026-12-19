@@ -26,9 +26,9 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, SM_SWAPBUTTON, SW_RESTORE, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindow, SM_SWAPBUTTON, SPI_GETCLIENTAREAANIMATION, SW_RESTORE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::places;
@@ -40,6 +40,21 @@ const BOTTOM_MARGIN: f32 = 14.0;
 /// way vanishes while a window is being maximized.
 pub fn has_system_backdrop() -> bool {
     windows_version::OsVersion::current().build >= 22621
+}
+
+/// « Effets d'animation », in the accessibility settings of Windows.
+pub fn animates() -> bool {
+    let mut on = windows_core::BOOL(1);
+    // SAFETY: a BOOL is what this setting writes, and `on` outlives the call.
+    let asked = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some((&raw mut on).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    asked.is_err() || on.as_bool()
 }
 
 #[derive(Clone, Copy, PartialEq)]

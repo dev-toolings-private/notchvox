@@ -68,6 +68,19 @@ pub const EFFORTS: [Effort; 5] = [
     Effort { id: "max" },
 ];
 
+/// How fast a model answers, besides the usual speed. Faster costs more, so none is
+/// ever chosen by itself.
+pub const SPEEDS: [&str; 2] = ["fast", "ultrafast"];
+
+/// Of `SPEEDS`, or empty for the usual one.
+pub fn speed_name(speed: &str) -> &'static str {
+    match speed {
+        "fast" => t!("speed.fast"),
+        "ultrafast" => t!("speed.ultrafast"),
+        _ => t!("speed.normal"),
+    }
+}
+
 #[derive(Clone)]
 pub struct Model {
     pub id: String,
@@ -75,6 +88,8 @@ pub struct Model {
     pub says: String,
     /// Of `EFFORTS`, in that order. Empty when there is no choice.
     pub efforts: Vec<&'static str>,
+    /// Of `SPEEDS`. Empty when it has only one.
+    pub speeds: Vec<&'static str>,
     /// Title of its part of the list, when the list is long. Same parts are in a row.
     pub group: String,
     /// The one its assistant starts with.
@@ -84,7 +99,15 @@ pub struct Model {
 impl Model {
     pub fn new(id: &str, name: &str, says: &str, efforts: &[String]) -> Self {
         let efforts = EFFORTS.iter().map(|e| e.id).filter(|id| efforts.iter().any(|e| e == id)).collect();
-        Self { id: id.into(), name: name.into(), says: says.into(), efforts, group: String::new(), starts: false }
+        Self {
+            id: id.into(),
+            name: name.into(),
+            says: says.into(),
+            efforts,
+            speeds: vec![],
+            group: String::new(),
+            starts: false,
+        }
     }
 }
 
@@ -151,6 +174,19 @@ impl Assistant {
         }
     }
 
+    /// The price of speed.
+    pub fn speed_says(&self) -> &'static str {
+        match self.kind {
+            Kind::Tool(Tool::Claude) => t!("speed.claude_says"),
+            _ => t!("speed.quota_says"),
+        }
+    }
+
+    /// Paid per question, with the user's API key.
+    pub fn by_key(&self) -> bool {
+        matches!(self.kind, Kind::Cloud(_))
+    }
+
     /// Absent, it can be installed. A key or a server has its own place in the settings.
     pub fn needs_installing(&self) -> bool {
         matches!(self.kind, Kind::Tool(_))
@@ -188,6 +224,8 @@ pub struct Asking {
     pub model: String,
     /// Empty when the model has no choice.
     pub effort: String,
+    /// Of `SPEEDS`. Empty for the usual speed.
+    pub speed: String,
     pub web: bool,
 }
 
@@ -213,8 +251,10 @@ impl Asking {
             None => config.efforts.get(id).map(String::as_str),
         };
         let effort = effort.unwrap_or_default().to_string();
+        let offers = |speed: &&String| models.iter().any(|m| m.id == model && m.speeds.contains(&speed.as_str()));
+        let speed = config.speeds.get(id).filter(offers).cloned().unwrap_or_default();
         let web = config.web && who.is_none_or(|at| ASSISTANTS[at].web);
-        Self { who, automatic: chosen.is_none(), models, model, effort, web }
+        Self { who, automatic: chosen.is_none(), models, model, effort, speed, web }
     }
 
     pub fn can_search(&self) -> bool {
@@ -237,6 +277,11 @@ impl Asking {
 
     pub fn effort_name(&self) -> &'static str {
         EFFORTS.iter().find(|e| e.id == self.effort).map_or("", Effort::name)
+    }
+
+    /// The speeds of the chosen model, besides the usual one.
+    pub fn speeds(&self) -> Vec<&'static str> {
+        self.known().map(|m| m.speeds.clone()).unwrap_or_default()
     }
 
     /// The efforts of the chosen model.
@@ -305,6 +350,8 @@ pub struct Conversation {
     session: Option<(usize, String)>,
     /// The model of the last answer.
     by: String,
+    /// What it could not do as asked.
+    note: Option<&'static str>,
 }
 
 /// Past exchanges told again to whoever does not keep them.
@@ -320,6 +367,10 @@ impl Conversation {
 
     pub fn by(&self) -> &str {
         &self.by
+    }
+
+    pub fn note(&self) -> Option<&'static str> {
+        self.note
     }
 
     pub fn clear(&mut self) {
@@ -348,7 +399,9 @@ impl Conversation {
 
     fn ask_one(&mut self, who: usize, question: &str, asking: &Asking, config: &Config) -> anyhow::Result<Reply> {
         let system = system_prompt(asking.web, asking.can_search());
+        self.note = None;
         let recent = |count: usize| &self.turns[self.turns.len().saturating_sub(count)..];
+        let mut note = None;
         let (text, sources, session) = match ASSISTANTS[who].kind {
             Kind::Tool(tool) => {
                 let session = self.session.as_ref().filter(|(with, _)| *with == who).map(|(_, id)| id.as_str());
@@ -362,11 +415,13 @@ impl Conversation {
                 let answer = tool.ask(&Request {
                     model: &asking.model,
                     effort: &asking.effort,
+                    speed: &asking.speed,
                     web: asking.web,
                     system: &system,
                     question,
                     session,
                 })?;
+                note = answer.note;
                 (answer.text, vec![], answer.session)
             }
             Kind::Cloud(at) => {
@@ -397,6 +452,7 @@ impl Conversation {
         self.turns.push((question.to_string(), reply.text.clone()));
         self.session = session.map(|id| (who, id));
         self.by = asking.name();
+        self.note = note;
         Ok(reply)
     }
 }
@@ -418,6 +474,9 @@ fn with_the_start(turns: &[(String, String)], question: &str) -> String {
     told + "\nMa question maintenant : " + question
 }
 
+/// Drawn by `answer.rs`, in the colours of the app.
+const DRAWINGS: &str = r##"Si l'utilisateur demande un schéma, un diagramme ou un dessin qui explique, dessine-le : un seul bloc ```svg, puis une ou deux phrases, sans répéter ce que le schéma montre. Jamais de schéma fait de caractères. Règles de ce SVG : viewBox="0 0 680 H", H ajusté au contenu, 20 de marge, pas de fond. Textes en fill="#e9e9ef", 15 px et font-weight 600 pour un nom, 12 px et fill="#a6a6b0" pour un détail. Boîtes en rect rx="10" fill="#3a3845" stroke="#5d5a6b" ; la plus importante en fill="#17435a" stroke="#2ba5e3" ; un groupe est un rect rx="14" sans fond, en pointillés stroke="#6d6a7c", son nom en haut à gauche à l'intérieur. Flèches droites ou à angle droit, stroke="#9b98a8" stroke-width="1.5", pointe par un marker placé dans defs. Une boîte mesure au moins 9 px par caractère de son texte le plus long, plus 32. Rien ne se chevauche, une flèche ne traverse ni texte ni boîte, son libellé est à côté d'elle. Dix boîtes au plus, des mots courts. Ni image, ni style, ni script, ni lien, ni foreignObject."##;
+
 fn system_prompt(web: bool, can_search: bool) -> String {
     let search = match (web, can_search) {
         (true, _) => {
@@ -438,8 +497,8 @@ fn system_prompt(web: bool, can_search: bool) -> String {
         "Tu es Murmure, un assistant vocal qui vit dans une petite barre flottante sur le bureau Windows. \
          L'utilisateur te parle à voix haute : sa question peut contenir des fautes de transcription, \
          devine l'intention. Réponds dans la langue de la question, en texte brut sans Markdown, \
-         sauf le code et les commandes, entre accents graves, \
-         en 2 à 5 phrases courtes, l'information utile d'abord. {search} \
+         sauf le code et les commandes, entre accents graves, ou dans un bloc ``` s'ils ont plusieurs lignes, \
+         en 2 à 5 phrases courtes, l'information utile d'abord. {DRAWINGS} {search} \
          L'utilisateur active ou coupe cette recherche quand il veut, même en pleine conversation : ce que tu \
          en as dit avant était juste, ne t'en excuse pas et n'en parle pas. Nous sommes le {}.",
         today()
@@ -523,6 +582,20 @@ mod tests {
         config.models.insert("openai".into(), "futur".into());
         config.efforts.insert("openai".into(), "high".into());
         assert_eq!(who(&config, &["claude"]), is("openai", "futur", "high", true));
+    }
+
+    #[test]
+    fn a_speed_is_only_for_the_models_that_have_it() {
+        let mut found = there(&["claude"]);
+        found[0].models[0].speeds = vec!["fast"];
+        let mut config = Config::default();
+        config.models.insert("claude".into(), "premier".into());
+        assert_eq!(Asking::new(&config, &found).speed, "");
+        config.speeds.insert("claude".into(), "fast".into());
+        assert_eq!(Asking::new(&config, &found).speed, "fast");
+        // Kept for later, but never asked of a model that does not offer it.
+        config.models.insert("claude".into(), "gpt-6.2-sol".into());
+        assert_eq!(Asking::new(&config, &found).speed, "");
     }
 
     #[test]
