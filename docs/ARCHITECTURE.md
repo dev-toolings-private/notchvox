@@ -1,6 +1,6 @@
 # Architecture
 
-Windows app only. The voice server (Parakeet for speech, Gemma for cleanup) is a separate program, not published yet; the routes the app uses are listed under « Who transcribes ».
+Windows app only. The voice server, `notchvox-voice` (Parakeet for speech, Gemma for cleanup), is a separate program, not published yet; the routes the app uses are listed under « Who transcribes ».
 
 ## A dictation
 

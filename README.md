@@ -75,8 +75,8 @@ they were set for other programs.
 
 ### With your own server
 
-Without a key, Notchvox uses a voice server of your own (Parakeet for speech, Gemma for
-cleanup) on a machine with a GPU. That server is not published yet; the routes the app
+Without a key, Notchvox uses a voice server of your own, `notchvox-voice` (Parakeet for
+speech, Gemma for cleanup), on a machine with a GPU. That server is not published yet; the routes the app
 uses are listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Notchvox expects it on
 `http://127.0.0.1:8765` (`server_url` in `config.toml`). When it is up, it also takes
 over if the provider fails or refuses the key.

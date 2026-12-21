@@ -87,7 +87,7 @@ Seule une clé donnée à Notchvox est utilisée : il ignore les variables d'env
 
 ### Avec ton serveur
 
-Sans clé, Notchvox utilise un serveur de voix à toi (Parakeet et Gemma), qui tourne sur une machine avec un GPU. Ce serveur n'est pas encore publié ; ses routes sont listées dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Notchvox l'attend sur `http://127.0.0.1:8765` (`server_url` dans `config.toml`). S'il tourne sur une autre machine, transfère son port :
+Sans clé, Notchvox utilise un serveur de voix à toi, `notchvox-voice` (Parakeet et Gemma), qui tourne sur une machine avec un GPU. Ce serveur n'est pas encore publié ; ses routes sont listées dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Notchvox l'attend sur `http://127.0.0.1:8765` (`server_url` dans `config.toml`). S'il tourne sur une autre machine, transfère son port :
 
 ```powershell
 ssh -N -L 8765:127.0.0.1:8765 ta-machine
