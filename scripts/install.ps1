@@ -52,10 +52,11 @@ $Source = (Resolve-Path $Source).Path
 Stop-Installed
 New-Item -ItemType Directory -Force $Destination | Out-Null
 Copy-Item $Source $exe -Force
-# The licenses go with the program, as they ask.
-foreach ($file in 'LICENSE', 'NOTICE.md') {
+# The licenses go with the program, as they ask. The third-party ones are written by
+# scripts\licenses.ps1, which `make install` runs first.
+foreach ($file in 'LICENSE', 'NOTICE.md', 'target\THIRD-PARTY-LICENSES.txt') {
     $from = Join-Path $PSScriptRoot "..\$file"
-    if (Test-Path $from) { Copy-Item $from (Join-Path $Destination $file) -Force }
+    if (Test-Path $from) { Copy-Item $from (Join-Path $Destination (Split-Path $file -Leaf)) -Force }
 }
 
 New-Item -ItemType Directory -Force $StartMenu | Out-Null

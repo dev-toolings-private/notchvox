@@ -1,5 +1,10 @@
 # gpui-macros 0.3.0 (pulled in by gpui-kit) uses `str::trim_prefix`, which is
 # not stable in Rust 1.99. Nightly already has it; switch back to `stable`
 # once a stable release includes it.
+#
+# A dated nightly, not the floating one: tomorrow's nightly may no longer build this.
+# To move it, pick a later date, then run `cargo test` and `cargo build --release`.
 [toolchain]
-channel = "nightly"
+channel = "nightly-2026-11-05"
+# rustc, cargo and the standard library: nothing else is needed to build.
+profile = "minimal"

@@ -5,7 +5,7 @@ SHELL := cmd.exe
 APP := notchvox.exe
 
 .DEFAULT_GOAL := dev
-.PHONY: dev debug stop install uninstall preview test-preview clean-preview clean
+.PHONY: dev debug stop install uninstall licenses package preview test-preview clean-preview clean
 
 # Stops the running island (Windows locks its .exe during a build), then
 # builds and runs it in this terminal, with its logs.
@@ -24,11 +24,24 @@ stop:
 # administrator rights. Your settings are not touched.
 install: stop
 	cargo build --release
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\licenses.ps1
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
 
 # Removes what `make install` put there. Settings and conversations are kept.
 uninstall: stop
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall
+
+# The licenses of every crate linked into the program, in one file that goes with it:
+# target\THIRD-PARTY-LICENSES.txt.
+licenses:
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\licenses.ps1
+
+# The archive to publish with a release: the program, its licenses and the READMEs, in
+# target\notchvox-<version>-windows-x64.zip, with its SHA-256.
+package:
+	cargo build --release
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\licenses.ps1
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 
 # Builds and tests beside the running island, which Windows keeps locked, in
 # target\preview. That folder holds a whole second build (about 6 GB): remove it

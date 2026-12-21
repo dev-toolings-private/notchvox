@@ -168,6 +168,8 @@ to hear what the microphone really sends. While Notchvox runs, Windows locks its
 executable: `make preview` and `make test-preview` build beside it, and
 `make clean-preview` removes that second build.
 
+`make package` builds the archive of a release, with the licenses of every library in it.
+
 How it works is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## License and names

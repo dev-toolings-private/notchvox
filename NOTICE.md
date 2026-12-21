@@ -18,7 +18,7 @@ work, listed here.
 
 ## Libraries
 
-Notchvox links about 900 Rust crates, each under its own license: MIT, Apache-2.0, BSD,
+Notchvox links about 420 Rust crates, each under its own license: MIT, Apache-2.0, BSD,
 ISC, Zlib, Unicode-3.0 and MPL-2.0 for a few (`dwrote`, `option-ext`), used unmodified.
 `Cargo.lock` names every one of them and its version. The main ones:
 
@@ -33,12 +33,9 @@ ISC, Zlib, Unicode-3.0 and MPL-2.0 for a few (`dwrote`, `option-ext`), used unmo
 - [windows-rs](https://github.com/microsoft/windows-rs) (MIT or Apache-2.0), Windows
   itself.
 
-To print the license of every crate, with [cargo-license](https://crates.io/crates/cargo-license):
-
-```powershell
-cargo install cargo-license
-cargo license
-```
+`make licenses` writes the license texts of every crate linked into the program to
+`target\THIRD-PARTY-LICENSES.txt`. That file goes with the program: `make install` puts it
+next to `notchvox.exe`, and `make package` puts it in the release archive.
 
 ## Designs we looked at
 
