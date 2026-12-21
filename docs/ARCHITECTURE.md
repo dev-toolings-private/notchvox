@@ -1,6 +1,6 @@
 # Architecture
 
-Windows app only. The voice server lives in its own private repository, [dev-toolings-private/murmure-voice](https://github.com/dev-toolings-private/murmure-voice).
+Windows app only. The voice server (Parakeet for speech, Gemma for cleanup) is a separate program, not published yet; the routes the app uses are listed under « Who transcribes ».
 
 ## A dictation
 
@@ -20,7 +20,7 @@ A question (Ctrl + Alt + M, the microphone button, or the dictation shortcut whi
 - **A cloud provider** (`cloud.rs`), by default as soon as one has a key. The whole clip is sent at the end, so there is no live preview; then the provider's chat model cleans the text up, only when it needs it. The spoken language is stated, which Parakeet does not allow.
 - **Our server**, otherwise. It also takes over when the provider fails, if it is up; the user is told.
 
-`PROVIDERS` holds everything that differs between providers. Keys come from `.env` in the folder Murmure is started from, else from the Windows Credential Manager (`keys.rs`). The cleanup prompt, `src/prompt_fr.txt`, is a copy of the server's: change both.
+`PROVIDERS` holds everything that differs between providers. Keys come from `.env` in the folder Notchvox is started from, else from the Windows Credential Manager (`keys.rs`). The cleanup prompt for French, `src/prompt_fr.txt`, is a copy of the server's: change both. Any other spoken language, or none stated, gets `src/prompt_en.txt`, which follows the conventions of the transcript's own language (`cloud::cleanup`).
 
 Mistral's newer Transcribe 3 is not used on purpose: it is a preview, and their terms allow training on what preview models receive (read on 2026-12-18).
 
@@ -57,6 +57,8 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 | `viewer.rs` | a drawing on its own, in a larger window |
 | `history.rs` | the conversations, in SQLite, and what is being asked right now |
 | `places.rs` | where the bar and the window were left |
+| `cue.rs` | the sound that says the microphone listens, made in memory |
+| `startup.rs` | starting with Windows, in the `Run` key that Task Manager also shows |
 | `voice.rs` | one recording: microphone → provider or server → paste or question |
 | `cloud.rs`, `keys.rs` | the cloud providers; their API keys |
 | `audio.rs` | microphone, level meter, resampling |
@@ -73,11 +75,17 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - A shortcut that another program owns is replaced by the next one on the list; the bar shows the real ones.
 - The microphone closes as soon as a recording ends. While a Bluetooth headset has its microphone on, Windows plays everything in it at phone quality; opening it takes 1 to 3 s (measured on AirPods Pro, at 8 kHz), and what is said meanwhile is lost.
 - A USB microphone has neither problem. `audio::choose` prefers it to a wireless headset, looks again at every recording, and respects a choice made in the bar or in Windows.
-- `make debug` opens the Diagnostic page and keeps the last recording in `%TEMP%\murmure-dernier-son.wav`, to hear what the microphone really sends. Otherwise no sound is written to disk.
+- `make debug` opens the Diagnostic page and keeps the last recording in `%TEMP%\notchvox-dernier-son.wav`, to hear what the microphone really sends. Otherwise no sound is written to disk.
 - `history.rs` is the one place that knows a conversation: the panel only asks it. An assistant's own session is kept in memory only; after a restart the last ten exchanges are told again. `secure_delete` is on: what is erased leaves the file. The assistants keep their own copies.
 - There is one conversation, in one ordinary window that opens small (500 × 620). A question asked from the bar opens it (`Island::heard_question`). Below `WIDE` it is a panel: pin, cross, always on top, history over the page. Above, it has the buttons of Windows and the history beside.
-- `bar` in `config.toml` is `top`, `bottom`, `floating` or `hidden`. An island is welded to its edge after CodeNotch: black, its corners flared into the edge (`welded_outline`), with a window region so that clicks pass around it. `win::fills_its_screen` hides it under a full-screen app on the same screen.
-- The window's surfaces are `island::color`: one piece of smoked glass, a raised card, chips, a white button. The thread is laid out like T3 Code's (MIT); the effort slider and the list of models, like Codex's desktop app. With an OpenAI key the list comes from `/models` (`cloud::openai_models` keeps the names that answer questions); `PROVIDERS` is only used when that fails, and for Mistral and Groq. The marks in `assets/logos` are its files. `Icons`, in `main.rs`, serves them next to the Lucide icons.
+- The sound plays once `Meter::live` says the microphone is open, not when the key goes down: on a Bluetooth headset that is seconds later. Escape is a global hotkey only while something is recorded and the window is not the one listening (`Island::hold_escape`). The last dictation stays in `Island::last_written`, never on disk.
+- The settings come in five `Part`s, one page each. In them the side lists the parts instead of the conversations (`Control::in_settings`); below `WIDE` they are tabs above the page (`Control::tabs`).
+- `place.rs` tells an app, a terminal with an agent, and a bare shell. In Windows Terminal with several tabs, the window's title is the one of the tab in sight, and each tab's console has its tab's title: `look` asks the consoles' titles to find the tab in sight. Reading a console means leaving one's own and joining it, so Notchvox asks itself, in a process of its own (`notchvox.exe --console-titles <pids>`). Two tabs of the same title, or titles it cannot read, count as a shell. `real_windows_terminal` (ignored) checks it against a real Windows Terminal.
+- While the user speaks, the bar says where the dictation goes (`Island::tell_where`, found on another thread). The paste looks again: the user may have moved.
+- The app was called Murmure until 0.1.0. What it kept then is taken over at the first launch, once: the folder `%APPDATA%\murmure` is renamed (`config::adopt_old_name`), a key kept as `murmure/<provider>` moves when it is first read (`keys::saved`), and the `Murmure` entry that started it with Windows is replaced (`startup::adopt`).
+- The welcome page (`Page::Welcome`) opens once, at the first launch (`welcomed` in `places.json`). It reuses the rows of the settings (`Control::voice_rows`, `shortcut_rows`).
+- `bar` in `config.toml` is `top`, `bottom`, `pill`, `floating` or `hidden`. The pill is the floating capsule, solid instead of glass, always at `Hwnd::bottom_centre`, not draggable, with white bars. An island is welded to its edge after CodeNotch: black, its corners flared into the edge (`welded_outline`), with a window region so that clicks pass around it. `win::fills_its_screen` hides it under a full-screen app on the same screen.
+- The window's surfaces are `island::color`: one piece of smoked glass, a raised card, chips, a white button. The thread is laid out like T3 Code's (MIT); the effort slider and the list of models, like Codex's desktop app. With an OpenAI key the list comes from `/models` (`cloud::openai_models` keeps the names that answer questions); `PROVIDERS` is only used when that fails, and for Mistral and Groq. An assistant's mark is its maker's (`assets/logos`, files from T3 Code), shown only to say who answers; one that has none gets its initials in a tile (`chat::logo`). `Icons`, in `main.rs`, serves the marks next to the Lucide icons.
 - A drawing is an SVG written by the assistant, following `DRAWINGS` in `agent.rs`. `answer::drawing` refuses any that names something outside itself: the SVG library would open files of this PC, and the assistant may have read a hostile page.
 - The speeds come from the assistants themselves (`codex debug models`); for Claude Code, only Opus 5.5 is offered, the one whose documentation says it works without a terminal. Its answer tells when it was refused (`fast_mode_state`).
 - The window has no microphone of its own: `Island::listen_for_window` lends the bar's, and the words come back through `take_said`. The window must never call the island while the island is updating it: see the `defer` in `open_window`.
@@ -86,7 +94,7 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - What was dictated is shown on the Diagnostic page and kept in memory only. `journal::note` messages must never contain it: they go to the terminal and into « Copier le diagnostic ».
 - The bar works on its own window through `Island::in_own_window`, never `update_in`: GPUI attaches an entity to the last window that drew it, and closing the ordinary window used to stop the bar for good.
 - The ordinary window's look follows [Monocode](https://github.com/hardbeat920/monocode)'s native app (MIT), without its code: the desktop blurred by Windows under a dark tint, one ink at several strengths (`ink` in `window.rs`), no system title bar, groups split by hairlines.
-- `build.rs` puts `assets/murmure.ico` into the executable, as icon 1: windows and the icon by the clock both use it. `assets/logo.svg` is the drawing.
+- `build.rs` puts `assets/notchvox.ico` into the executable, as icon 1: windows and the icon by the clock both use it. `assets/logo.svg` is the drawing.
 - Web pages can carry orders for whoever reads them, so an assistant gets the web and nothing else. Claude Code and Grok get a list of allowed tools. Codex gets its command tool turned off and a read-only sandbox; a version without that switch is refused. OpenCode gets an agent of our own whose rules deny everything else, and `acp.rs` refuses every permission.
 - Grok speaks ACP too, but its tools can only be taken away on its command line. Codex has no ACP of its own.
 - Each assistant keeps its own conversation. When another one takes over, it is told the last ten exchanges.

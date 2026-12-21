@@ -130,7 +130,7 @@ fn open(mut connection: Connection) -> anyhow::Result<Connection> {
     match change.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
         0 => change.execute_batch(TABLES)?,
         VERSION => {}
-        // Made by a later Murmure: writing in it could break it.
+        // Made by a later Notchvox: writing in it could break it.
         _ => anyhow::bail!(t!("talk.too_recent")),
     }
     change.commit()?;
@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn a_file_comes_back_as_it_was_left() {
-        let folder = std::env::temp_dir().join(format!("murmure-talks-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("notchvox-talks-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let file = folder.join("conversations.db");
         let mut memory = Memory::new(Some(on_disk(&file).unwrap()));

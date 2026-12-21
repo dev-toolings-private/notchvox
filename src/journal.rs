@@ -1,5 +1,5 @@
 //! What the Diagnostic page shows: messages, and how the last dictation went.
-//! Kept in memory only: closing Murmure forgets it. Messages never contain what
+//! Kept in memory only: closing Notchvox forgets it. Messages never contain what
 //! was said; the last dictation does, for the user's eyes.
 
 use std::collections::VecDeque;
@@ -88,7 +88,7 @@ pub fn now() -> String {
 /// In the terminal, and on the Diagnostic page.
 pub fn note(text: impl Into<String>) {
     let text = text.into();
-    eprintln!("murmure: {text}");
+    eprintln!("notchvox: {text}");
     let mut lines = LINES.lock().unwrap();
     if lines.len() == KEPT {
         lines.pop_front();
@@ -134,7 +134,7 @@ pub fn keep_sound(keep: bool) {
 }
 
 pub fn sound_file() -> PathBuf {
-    std::env::temp_dir().join("murmure-dernier-son.wav")
+    std::env::temp_dir().join("notchvox-dernier-son.wav")
 }
 
 #[cfg(test)]

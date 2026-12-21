@@ -75,7 +75,7 @@ struct Out {
 pub struct Meter {
     /// Part of the name of the chosen microphone; empty to let `choose` decide.
     wanted: RefCell<String>,
-    /// Seconds it stays open once nobody listens. `ALWAYS`: until Murmure quits.
+    /// Seconds it stays open once nobody listens. `ALWAYS`: until Notchvox quits.
     stay: Arc<AtomicU64>,
     current: RefCell<Option<Arc<Opening>>>,
 }

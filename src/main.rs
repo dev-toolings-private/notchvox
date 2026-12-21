@@ -8,6 +8,7 @@ mod audio;
 mod cloud;
 mod config;
 mod context;
+mod cue;
 mod glass;
 mod history;
 mod i18n;
@@ -22,6 +23,7 @@ mod place;
 mod places;
 mod polish;
 mod speech;
+mod startup;
 mod tools;
 mod tray;
 mod viewer;
@@ -34,8 +36,9 @@ use gpui_kit::*;
 
 use crate::island::Island;
 
-/// The icons of GPUI Kit, and the marks of the assistants. Those come from T3 Code
-/// (MIT, github.com/pingdotgg/t3code) and belong to their owners.
+/// The icons of GPUI Kit, and the marks of the assistants. The files come from T3 Code
+/// (MIT, github.com/pingdotgg/t3code); the marks are trademarks of their owners, shown
+/// only to say who answers (see NOTICE.md).
 struct Icons;
 
 impl AssetSource for Icons {
@@ -56,12 +59,20 @@ impl AssetSource for Icons {
 }
 
 fn main() {
-    // Two islands would both hear the dictation key and paste twice.
-    let lock = std::fs::File::create(std::env::temp_dir().join("murmure.lock"));
-    if lock.as_ref().is_ok_and(|file| file.try_lock().is_err()) {
-        eprintln!("murmure: déjà lancé");
+    // Notchvox asking itself, in a process of its own, the titles of terminal consoles.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some(place::CONSOLE_TITLES) {
+        place::print_console_titles(&args[2..]);
         return;
     }
+    // Two islands would both hear the dictation key and paste twice.
+    let lock = std::fs::File::create(std::env::temp_dir().join("notchvox.lock"));
+    if lock.as_ref().is_ok_and(|file| file.try_lock().is_err()) {
+        eprintln!("notchvox: déjà lancé");
+        return;
+    }
+    config::adopt_old_name();
+    startup::follow();
     gpui_kit::application().with_assets(Icons).run(|cx| {
         gpui_kit::init(cx);
         cx.set_reduce_motion(!win::animates());
@@ -88,7 +99,7 @@ fn main() {
             // The island never takes focus (it must not steal it), and GPUI
             // caps unfocused windows at ~30 fps by default: animations would stutter.
             inactive_frame_interval: None,
-            app_id: Some("murmure".into()),
+            app_id: Some("notchvox".into()),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Island::new(window, cx))).detach_and_log_err(cx);

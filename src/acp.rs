@@ -231,7 +231,7 @@ pub mod tests {
     /// An agent made of a PowerShell script that plays back `answers`, one per
     /// message it receives, and writes what it received to a file.
     pub fn player(name: &str, answers: &[&str]) -> (Command, std::path::PathBuf) {
-        let folder = std::env::temp_dir().join(format!("murmure-acp-{name}-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("notchvox-acp-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("answers.txt"), answers.join("\n")).unwrap();
         let script = "$in=[Console]::In; foreach ($a in [IO.File]::ReadAllLines(\"$PSScriptRoot\\answers.txt\")) { \

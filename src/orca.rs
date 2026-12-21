@@ -262,7 +262,7 @@ mod tests {
             json!({
                 "handle": handle, "agentIdentity": kind, "title": title, "connected": true, "writable": true,
                 "orphaned": false, "branch": "refs/heads/main", "worktreeId": place,
-                "worktreePath": format!("/home/kev/lab/{place}"),
+                "worktreePath": format!("/home/ada/lab/{place}"),
             })
         };
         let mut shell = terminal("t2", Value::Null, "npm run dev", "a");

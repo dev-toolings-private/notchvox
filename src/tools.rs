@@ -1,5 +1,5 @@
 //! The assistants installed on this PC, each with the account it is already
-//! signed in to: Murmure has no password nor key of theirs.
+//! signed in to: Notchvox has no password nor key of theirs.
 //!
 //! - Claude Code, Codex and Grok run once per question. Grok also speaks ACP, but
 //!   only this way can its tools be taken away.
@@ -119,7 +119,7 @@ impl Tool {
     /// An empty folder of our own: they file conversations by folder, and look
     /// for instructions in it.
     fn folder(self) -> anyhow::Result<PathBuf> {
-        let name = if self == Tool::OpenCode { "murmure-opencode" } else { "murmure-claude" };
+        let name = if self == Tool::OpenCode { "notchvox-opencode" } else { "notchvox-claude" };
         let folder = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&folder).context(t!("assistant.temp_folder"))?;
         Ok(folder)
@@ -384,7 +384,7 @@ impl Tool {
     }
 }
 
-const OPENCODE_AGENT: &str = "murmure";
+const OPENCODE_AGENT: &str = "notchvox";
 
 /// Not a provider: see `agent::group_name`.
 const FREE: &str = "group.free";
@@ -449,7 +449,7 @@ fn opencode_settings(version: &str, system: &str, web: bool) -> Value {
     if web {
         rules.extend([("websearch", "allow"), ("webfetch", "allow")]);
     }
-    let description = "Répond aux questions posées à Murmure";
+    let description = "Répond aux questions posées à Notchvox";
     if major == Some("1") {
         let permission: serde_json::Map<String, Value> =
             rules.into_iter().map(|(action, effect)| (action.to_string(), json!(effect))).collect();
@@ -750,17 +750,17 @@ mod tests {
 
     #[test]
     fn opencode_gets_the_web_and_nothing_else() {
-        let old = opencode_settings("1.18.2\n", "Tu es Murmure.", true);
+        let old = opencode_settings("1.18.2\n", "Tu es Notchvox.", true);
         assert_eq!(
-            old["agent"]["murmure"]["permission"],
+            old["agent"]["notchvox"]["permission"],
             json!({ "*": "deny", "websearch": "allow", "webfetch": "allow" })
         );
-        assert_eq!(old["agent"]["murmure"]["prompt"], "Tu es Murmure.");
-        let new = opencode_settings("opencode 2.0.4", "Tu es Murmure.", false);
+        assert_eq!(old["agent"]["notchvox"]["prompt"], "Tu es Notchvox.");
+        let new = opencode_settings("opencode 2.0.4", "Tu es Notchvox.", false);
         assert_eq!(
-            new["agents"]["murmure"]["permissions"],
+            new["agents"]["notchvox"]["permissions"],
             json!([{ "action": "*", "resource": "*", "effect": "deny" }])
         );
-        assert_eq!(new["default_agent"], "murmure");
+        assert_eq!(new["default_agent"], "notchvox");
     }
 }

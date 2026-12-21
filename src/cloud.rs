@@ -2,7 +2,7 @@
 //!
 //! They all follow OpenAI's two routes, `/audio/transcriptions` and
 //! `/chat/completions`; `PROVIDERS` holds what differs. Only a key given
-//! to Murmure sends the voice out (see `keys.rs`): one found in the environment
+//! to Notchvox sends the voice out (see `keys.rs`): one found in the environment
 //! was put there for something else. The provider never gets the window title nor the text around
 //! the caret, only the app's name.
 //!
@@ -112,10 +112,28 @@ const ANSWER: Duration = Duration::from_secs(25);
 const LIST: Duration = Duration::from_secs(4);
 /// A question may take several searches.
 const THINK: Duration = Duration::from_secs(180);
-const BOUNDARY: &str = "murmure-5b0c9d27e1f84a36";
+const BOUNDARY: &str = "notchvox-5b0c9d27e1f84a36";
 
-/// Shared with the `murmure-voice` server (`prompts/prompt_fr.txt`): change both.
-const PROMPT: &str = include_str!("prompt_fr.txt");
+/// How to tidy a dictation. The French one is shared with the voice server
+/// (`prompts/prompt_fr.txt`): change both. The other is for every other language, and
+/// for when the provider guesses it: it follows the conventions of the transcript's own.
+const PROMPT_FR: &str = include_str!("prompt_fr.txt");
+const PROMPT_EN: &str = include_str!("prompt_en.txt");
+
+/// The system prompt and the words around the app's name, for that spoken language.
+fn cleanup(language: &str, entries: &[String], app: &str) -> (String, String) {
+    let french = language.trim().to_lowercase().starts_with("fr");
+    let list = |none: &str| if entries.is_empty() { none.to_string() } else { entries.join(", ") };
+    if french {
+        let context =
+            if app.is_empty() { String::new() } else { format!("<contexte>\napplication : {app}\n</contexte>\n") };
+        (PROMPT_FR.replace("{{DICTIONNAIRE}}", &list("(aucun)")), context)
+    } else {
+        let context =
+            if app.is_empty() { String::new() } else { format!("<context>\napplication: {app}\n</context>\n") };
+        (PROMPT_EN.replace("{{DICTIONARY}}", &list("(none)")), context)
+    }
+}
 
 // No `Debug`: the key must not end up in a log line by accident.
 #[derive(Clone)]
@@ -192,19 +210,18 @@ impl Cloud {
         Ok(answer["text"].as_str().context(t!("cloud.no_text"))?.trim().to_string())
     }
 
-    /// Hesitations out, punctuation in. `app` is the name of the focused app.
-    pub fn clean(&self, raw: &str, app: &str, dictionary: &[Entry]) -> anyhow::Result<String> {
+    /// Hesitations out, punctuation in. `app` is the name of the focused app, and
+    /// `language` the one spoken, as in the settings.
+    pub fn clean(&self, raw: &str, app: &str, language: &str, dictionary: &[Entry]) -> anyhow::Result<String> {
         let entries: Vec<String> = dictionary
             .iter()
             .map(|e| e.replacement.as_ref().map_or(e.term.clone(), |to| format!("{} → {to}", e.term)))
             .collect();
-        let entries = if entries.is_empty() { "(aucun)".to_string() } else { entries.join(", ") };
-        let context =
-            if app.is_empty() { String::new() } else { format!("<contexte>\napplication : {app}\n</contexte>\n") };
+        let (system, context) = cleanup(language, &entries, app);
         let mut body: Value = serde_json::from_str(self.provider.options)?;
         body["model"] = json!(self.provider.chat);
         body["messages"] = json!([
-            { "role": "system", "content": PROMPT.replace("{{DICTIONNAIRE}}", &entries) },
+            { "role": "system", "content": system },
             { "role": "user", "content": format!("{context}<transcript>{raw}</transcript>") },
         ]);
         let response = agent()
@@ -450,10 +467,15 @@ pub fn needs_cleanup(text: &str) -> bool {
         je voulais dire|plutôt|dix|onze|douze|treize|quatorze|quinze|seize|vingt|trente|quarante|cinquante|soixante|\
         cent|mille|point|point virgule|deux points|virgule|nouveau paragraphe|à la ligne|premièrement|deuxièmement|\
         troisièmement|primo|secundo|tiret";
+    // The same signs in English: hesitations, corrections, numbers in words, dictated signs.
+    const SIGNS_EN: &str = "um|uh|er|erm|you know|i mean|no wait|scratch that|sorry|actually|ten|eleven|twelve|\
+        thirteen|fourteen|fifteen|sixteen|twenty|thirty|forty|fifty|sixty|hundred|thousand|period|full stop|comma|\
+        question mark|exclamation mark|semicolon|colon|new paragraph|new line|firstly|secondly|thirdly|first of all|dash";
     let words: Vec<String> =
         text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect();
     let spaced = format!(" {} ", words.join(" "));
-    words.len() >= 3 && SIGNS.split('|').any(|sign| spaced.contains(&format!(" {sign} ")))
+    let said = |signs: &str| signs.split('|').any(|sign| spaced.contains(&format!(" {} ", sign.trim())));
+    words.len() >= 3 && (said(SIGNS) || said(SIGNS_EN))
 }
 
 #[cfg(test)]
@@ -523,7 +545,7 @@ pub mod tests {
     #[test]
     fn cleans_without_private_context() {
         let (cloud, seen) = provider(vec![(200, r#"{"choices":[{"message":{"content":"Merci Chloé."}}]}"#)]);
-        assert_eq!(cloud.clean("euh merci Cloé", "slack.exe", &dictionary()).unwrap(), "Merci Chloé.");
+        assert_eq!(cloud.clean("euh merci Cloé", "slack.exe", "fr", &dictionary()).unwrap(), "Merci Chloé.");
         let requests = seen.join().unwrap();
         let body: Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!((body["model"].as_str(), body["reasoning_effort"].as_str()), (Some("gpt-6-luna"), Some("none")));
@@ -533,6 +555,18 @@ pub mod tests {
             body["messages"][1]["content"],
             "<contexte>\napplication : slack.exe\n</contexte>\n<transcript>euh merci Cloé</transcript>"
         );
+    }
+
+    #[test]
+    fn another_language_is_tidied_in_its_own_way() {
+        let (system, context) = cleanup("en", &["Chloe".to_string()], "slack.exe");
+        assert!(system.starts_with("You are the cleanup engine") && system.trim_end().ends_with("Chloe"));
+        assert_eq!(context, "<context>\napplication: slack.exe\n</context>\n");
+        // Guessed by the provider, or any other language: the prompt that takes no side.
+        assert!(cleanup("", &[], "").0.trim_end().ends_with("(none)") && cleanup("de", &[], "").1.is_empty());
+        assert!(cleanup("fr-FR", &[], "").0.trim_end().ends_with("(aucun)"));
+        assert!(needs_cleanup("um so can you send it") && needs_cleanup("see you Friday at ten period"));
+        assert!(!needs_cleanup("Can you send me the report?"));
     }
 
     #[test]
@@ -565,7 +599,7 @@ pub mod tests {
             r#"{"output":[{"type":"web_search_call"},{"type":"message","content":[{"type":"output_text","text":"Il pleut.","annotations":[{"type":"url_citation","title":"Météo","url":"https://a.fr"},{"type":"url_citation","title":"Météo","url":"https://a.fr"}]}]}]}"#,
         )]);
         let turns = [("Bonjour".to_string(), "Salut".to_string())];
-        let (text, sources) = cloud.answer("gpt-6.2-sol", "low", true, "Tu es Murmure.", &turns, "Météo ?").unwrap();
+        let (text, sources) = cloud.answer("gpt-6.2-sol", "low", true, "Tu es Notchvox.", &turns, "Météo ?").unwrap();
         assert_eq!((text.as_str(), sources.len()), ("Il pleut.", 1));
         let requests = seen.join().unwrap();
         assert!(requests[0].starts_with("POST /responses "));
@@ -595,7 +629,7 @@ pub mod tests {
             (404, "{}"),
         ]);
         assert!(server_thinks(&cloud.base));
-        assert_eq!(ask_server(&cloud.base, "Tu es Murmure.", &[], "Salut").unwrap(), "Bonjour.");
+        assert_eq!(ask_server(&cloud.base, "Tu es Notchvox.", &[], "Salut").unwrap(), "Bonjour.");
         assert!(ask_server(&cloud.base, "", &[], "Salut").unwrap_err().to_string().contains("make up"));
         let requests = seen.join().unwrap();
         assert!(requests[1].starts_with("POST /v1/chat/completions ") && !requests[1].contains("uthorization"));

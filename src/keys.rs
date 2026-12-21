@@ -1,4 +1,4 @@
-//! API keys. Either in the `.env` file of the folder Murmure is started from,
+//! API keys. Either in the `.env` file of the folder Notchvox is started from,
 //! which git ignores, or typed into the bar and kept by the Windows Credential
 //! Manager, encrypted for this Windows account. Never in a log.
 
@@ -12,6 +12,11 @@ use windows::Win32::Security::Credentials::{
 use windows::core::{HSTRING, PWSTR};
 
 fn target(provider: &str) -> HSTRING {
+    HSTRING::from(format!("notchvox/{provider}"))
+}
+
+/// Where the app kept it when it was called Murmure, until 0.1.0.
+fn former_target(provider: &str) -> HSTRING {
     HSTRING::from(format!("murmure/{provider}"))
 }
 
@@ -35,11 +40,23 @@ fn read(file: &str, variable: &str) -> Option<String> {
     values.next_back().filter(|value| !value.is_empty()).map(String::from)
 }
 
+/// A key kept under the app's former name moves to the new one, then leaves the old.
 fn saved(provider: &str) -> Option<String> {
+    kept(&target(provider)).or_else(|| {
+        let key = kept(&former_target(provider))?;
+        if set(provider, &key).is_ok() {
+            // SAFETY: a plain deletion by name; nothing to delete is fine.
+            let _ = unsafe { CredDeleteW(&former_target(provider), CRED_TYPE_GENERIC, None) };
+        }
+        Some(key)
+    })
+}
+
+fn kept(target: &HSTRING) -> Option<String> {
     let mut found: *mut CREDENTIALW = std::ptr::null_mut();
     // SAFETY: `found` is only read when the call succeeds, then freed once.
     unsafe {
-        CredReadW(&target(provider), CRED_TYPE_GENERIC, None, &mut found).ok()?;
+        CredReadW(target, CRED_TYPE_GENERIC, None, &mut found).ok()?;
         let credential = &*found;
         let bytes = match credential.CredentialBlobSize {
             0 => Vec::new(),
@@ -52,12 +69,16 @@ fn saved(provider: &str) -> Option<String> {
 
 /// An empty key erases the saved one.
 pub fn set(provider: &str, key: &str) -> io::Result<()> {
-    let mut name: Vec<u16> = target(provider).iter().copied().chain([0]).collect();
+    put(&target(provider), key)
+}
+
+fn put(target: &HSTRING, key: &str) -> io::Result<()> {
+    let mut name: Vec<u16> = target.iter().copied().chain([0]).collect();
     let mut blob = key.as_bytes().to_vec();
     // SAFETY: both buffers outlive the calls, and Windows copies them.
     let done = unsafe {
         if key.is_empty() {
-            match CredDeleteW(&target(provider), CRED_TYPE_GENERIC, None) {
+            match CredDeleteW(target, CRED_TYPE_GENERIC, None) {
                 Err(err) if err.code() == ERROR_NOT_FOUND.to_hresult() => Ok(()),
                 other => other,
             }
@@ -94,7 +115,8 @@ mod tests {
 
     #[test]
     fn the_example_names_every_provider() {
-        let example = include_str!("../.env.example");
+        // Git checks it out with CRLF on Windows (core.autocrlf).
+        let example = include_str!("../.env.example").replace("\r\n", "\n");
         for provider in &crate::cloud::PROVIDERS {
             assert!(example.contains(&format!("\n{}=\n", provider.variable)), "{}", provider.id);
         }
@@ -109,6 +131,12 @@ mod tests {
         assert_eq!(saved(&provider).as_deref(), Some("clé-2"));
         set(&provider, "").unwrap();
         assert_eq!(saved(&provider), None);
+        set(&provider, "").unwrap();
+
+        // Kept under the app's former name: it moves to the new one.
+        put(&former_target(&provider), "ancienne").unwrap();
+        assert_eq!(saved(&provider).as_deref(), Some("ancienne"));
+        assert_eq!((kept(&former_target(&provider)), kept(&target(&provider)).as_deref()), (None, Some("ancienne")));
         set(&provider, "").unwrap();
     }
 }

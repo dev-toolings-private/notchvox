@@ -1,5 +1,5 @@
-//! Settings: `%APPDATA%\murmure\config.toml` and `dictionary.txt` next to it.
-//! `MURMURE_CONFIG_DIR` moves the folder, `MURMURE_SERVER` overrides the URL.
+//! Settings: `%APPDATA%\notchvox\config.toml` and `dictionary.txt` next to it.
+//! `NOTCHVOX_CONFIG_DIR` moves the folder, `NOTCHVOX_SERVER` overrides the URL.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,8 +29,11 @@ pub struct Config {
     /// once. The same price as above, for that time.
     pub mic_stays_seconds: u64,
     /// Where the bar lives: `top` or `bottom`, welded to that edge of the screen;
-    /// `floating`, anywhere; `hidden`, only there while it is used.
+    /// `pill`, a small dark pill in the middle above the taskbar; `floating`, anywhere;
+    /// `hidden`, only there while it is used.
     pub bar: String,
+    /// A short sound once the microphone listens.
+    pub sounds: bool,
     /// Mouse button that dictates, of `mouse::BUTTONS`. Empty: none.
     pub mouse_button: String,
     /// Silence that ends a dictation started by a click. Longer lets the user
@@ -50,7 +53,7 @@ pub struct Config {
     /// Whether they may search the web.
     pub web: bool,
     /// Keep the conversations with the assistants on this PC. Else they are gone when
-    /// Murmure quits.
+    /// Notchvox quits.
     pub keep_conversations: bool,
     /// Wait between writing the clipboard and Ctrl+V: Chromium reads it late.
     pub paste_delay_ms: u64,
@@ -79,6 +82,7 @@ impl Default for Config {
             keep_mic_open: false,
             mic_stays_seconds: 0,
             bar: "top".into(),
+            sounds: true,
             mouse_button: String::new(),
             end_after_silence_ms: 1500,
             send: "click".into(),
@@ -130,7 +134,7 @@ impl Config {
                 Some(t!("config.ignored", error = err)),
             ),
         };
-        if let Some(url) = std::env::var("MURMURE_SERVER").ok().filter(|u| !u.trim().is_empty()) {
+        if let Some(url) = std::env::var("NOTCHVOX_SERVER").ok().filter(|u| !u.trim().is_empty()) {
             config.server_url = url.trim().into();
         }
         (config, problem)
@@ -176,11 +180,29 @@ fn with_setting(text: &str, setting: &str, value: toml::Value) -> String {
     lines.join("\n") + "\n"
 }
 
+/// The app was called Murmure until 0.1.0: the folder it kept (settings, dictionary,
+/// conversations, places) takes the new name, once. Left alone when the new one is
+/// already there, or when the folder is set by hand.
+pub fn adopt_old_name() {
+    if std::env::var_os("NOTCHVOX_CONFIG_DIR").is_some_and(|d| !d.is_empty()) {
+        return;
+    }
+    let Some(home) = std::env::var_os("APPDATA").map(PathBuf::from) else { return };
+    adopt(&home.join("murmure"), &home.join("notchvox"));
+}
+
+fn adopt(before: &Path, now: &Path) {
+    if before.is_dir() && !now.exists() {
+        // Still open in the old program: next time.
+        let _ = std::fs::rename(before, now);
+    }
+}
+
 pub fn dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("MURMURE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os("NOTCHVOX_CONFIG_DIR").filter(|d| !d.is_empty()) {
         return dir.into();
     }
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("murmure")
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("notchvox")
 }
 
 #[cfg(test)]
@@ -225,6 +247,22 @@ mod tests {
         let config: Config = toml::from_str(&text).unwrap();
         assert_eq!(config.models["groq"], "openai/gpt-oss-20b");
         assert_eq!((config.models.len(), config.snippets.len()), (2, 1));
+    }
+
+    #[test]
+    fn the_folder_of_the_old_name_is_taken_over_once() {
+        let home = std::env::temp_dir().join(format!("notchvox-adopt-{}", std::process::id()));
+        let (before, now) = (home.join("murmure"), home.join("notchvox"));
+        std::fs::create_dir_all(&before).unwrap();
+        std::fs::write(before.join("config.toml"), "bar = \"pill\"\n").unwrap();
+        adopt(&before, &now);
+        assert!(!before.exists());
+        assert_eq!(std::fs::read_to_string(now.join("config.toml")).unwrap(), "bar = \"pill\"\n");
+        // A folder of the old name that comes back does not replace the new one.
+        std::fs::create_dir_all(&before).unwrap();
+        adopt(&before, &now);
+        assert!(before.exists() && now.join("config.toml").exists());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

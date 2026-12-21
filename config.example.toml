@@ -1,4 +1,4 @@
-# Copy to %APPDATA%\murmure\config.toml. Every line is optional.
+# Copy to %APPDATA%\notchvox\config.toml. Every line is optional.
 # The personal dictionary goes next to it, in dictionary.txt: one term per line,
 # or `heard -> written`.
 
@@ -11,7 +11,7 @@ interface = ""
 # Language you speak, for the cloud providers. Empty: they guess.
 language = "fr"
 
-# The voice server (murmure-voice), reached via: ssh -N -L 8765:127.0.0.1:8765 dev
+# Your own voice server, when it is on another machine: ssh -N -L 8765:127.0.0.1:8765 your-machine
 server_url = "http://127.0.0.1:8765"
 # Part of the microphone's name, or pick it in the bar. Empty: the Windows default,
 # except that a USB microphone is preferred to a Bluetooth headset.
@@ -24,8 +24,12 @@ keep_mic_open = false
 mic_stays_seconds = 0
 
 # Where the bar lives: "top" or "bottom" (an island welded to that edge of the screen),
+# "pill" (a small dark pill in the middle, above the taskbar),
 # "floating" (anywhere), or "hidden" (only there while it is used).
 bar = "top"
+
+# A short sound once the microphone listens: speak from then on.
+sounds = true
 
 # Mouse button that dictates: back, forward, middle, or empty for none. Other apps no
 # longer receive it.
@@ -52,7 +56,7 @@ speeds = {}
 # Whether they may search the web.
 web = true
 # Keep the conversations on this PC, in conversations.db next to this file. false: the
-# new ones are gone when Murmure quits.
+# new ones are gone when Notchvox quits.
 keep_conversations = true
 
 # Delay after writing the clipboard, before Ctrl+V (Chromium / Electron read it late).

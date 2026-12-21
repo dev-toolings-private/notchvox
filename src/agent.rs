@@ -496,7 +496,7 @@ fn system_prompt(web: bool, can_search: bool) -> String {
         }
     };
     format!(
-        "Tu es Murmure, un assistant vocal qui vit dans une petite barre flottante sur le bureau Windows. \
+        "Tu es Notchvox, un assistant vocal qui vit dans une petite barre flottante sur le bureau Windows. \
          L'utilisateur te parle à voix haute : sa question peut contenir des fautes de transcription, \
          devine l'intention. Réponds dans la langue de la question, en texte brut sans Markdown, \
          sauf le code et les commandes, entre accents graves, ou dans un bloc ``` s'ils ont plusieurs lignes, \

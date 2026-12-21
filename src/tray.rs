@@ -1,4 +1,4 @@
-//! The icon by the clock: the way back to Murmure when its window is closed.
+//! The icon by the clock: the way back to Notchvox when its window is closed.
 
 use crate::t;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};

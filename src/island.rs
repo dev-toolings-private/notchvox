@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -15,6 +16,7 @@ use crate::agent::{self, ASSISTANTS, Asking, State};
 use crate::audio::{self, Kind, Meter, Microphone};
 use crate::cloud::{Cloud, PROVIDERS};
 use crate::config::{self, Config};
+use crate::cue;
 use crate::glass::Glass;
 use crate::history;
 use crate::i18n;
@@ -23,6 +25,8 @@ use crate::keys;
 use crate::mouse::{self, Mouse};
 use crate::orca::{self, Agent};
 use crate::paste;
+use crate::place::{self, Place};
+use crate::places;
 use crate::speech::{self, Speech};
 use crate::t;
 use crate::tray::{Tray, Wish};
@@ -58,7 +62,9 @@ pub mod color {
     pub const ACCENT: u32 = 0x169ad8;
     pub const WARNING: u32 = 0xe9b35f;
     /// Around the island, so that it shows on a black screen (RGBA).
-    pub const RIM: u32 = 0xffffff2e;
+    pub const RIM: u32 = 0xffffff17;
+    /// The pill at the bottom of the screen (RGBA).
+    pub const PILL_SOLID: u32 = 0x0b0b0ff2;
 }
 
 const UI_FONT: &str = "Segoe UI Variable Text";
@@ -242,12 +248,12 @@ pub enum Aside {
 
 #[derive(Clone)]
 pub enum Action {
-    /// An empty name lets Murmure choose.
+    /// An empty name lets Notchvox choose.
     Microphone(String),
     Provider(usize),
     EnterKey(usize),
     Server,
-    /// Who answers the questions, of `ASSISTANTS`. `None` lets Murmure choose.
+    /// Who answers the questions, of `ASSISTANTS`. `None` lets Notchvox choose.
     Assistant(Option<usize>),
     /// Names of a model and of an effort of that assistant.
     Model(String),
@@ -316,7 +322,7 @@ fn tail(text: &str, max: usize) -> String {
     format!("…{}", end.split_once(' ').map_or(end.as_str(), |(_, rest)| rest))
 }
 
-/// « Casque (AirPods Pro de kevin - Find My) » is « AirPods Pro de kevin ».
+/// « Casque (AirPods Pro de Camille - Find My) » is « AirPods Pro de Camille ».
 fn short_name(name: &str) -> String {
     let inner = name.split_once('(').and_then(|(_, rest)| rest.trim_end().strip_suffix(')')).unwrap_or(name);
     // Windows numbers a device plugged into another port: « 2- Wave Go ».
@@ -371,22 +377,46 @@ fn welded_outline(bounds: Bounds<Pixels>, radius: f32, edge: Edge) -> (Option<Pa
         let y = if edge == Edge::Top { y } else { h - y };
         bounds.origin + point(px(x), px(y))
     };
-    let trace = |mut path: PathBuilder, closed: bool| {
-        let (f, near, k) = (flare, flare * (1. - ROUND), r * (1. - ROUND));
-        path.move_to(at(-f, 0.));
-        path.cubic_bezier_to(at(0., f), at(-near, 0.), at(0., near));
-        path.line_to(at(0., h - r));
-        path.cubic_bezier_to(at(r, h), at(0., h - k), at(k, h));
-        path.line_to(at(w - r, h));
-        path.cubic_bezier_to(at(w, h - r), at(w - k, h), at(w, h - k));
-        path.line_to(at(w, f));
-        path.cubic_bezier_to(at(w + f, 0.), at(w, near), at(w + near, 0.));
-        if closed {
-            path.close();
-        }
-        path.build().ok()
-    };
-    (trace(PathBuilder::fill(), true), trace(PathBuilder::stroke(px(1.)), false))
+    let (near, k) = (flare * (1. - ROUND), r * (1. - ROUND));
+    let mut fill = PathBuilder::fill();
+    fill.move_to(at(-flare, 0.));
+    fill.cubic_bezier_to(at(0., flare), at(-near, 0.), at(0., near));
+    fill.line_to(at(0., h - r));
+    fill.cubic_bezier_to(at(r, h), at(0., h - k), at(k, h));
+    fill.line_to(at(w - r, h));
+    fill.cubic_bezier_to(at(w, h - r), at(w - k, h), at(w, h - k));
+    fill.line_to(at(w, flare));
+    fill.cubic_bezier_to(at(w + flare, 0.), at(w, near), at(w + near, 0.));
+    fill.close();
+    // The rim only follows the sides and the bottom: along the flares it drew a seam
+    // against the edge of the screen. Half a pixel inside, on whole pixels: a line
+    // across two pixels looked grey and soft.
+    let (i, ri) = (0.5, r - 0.5);
+    let ki = ri * (1. - ROUND);
+    let mut rim = PathBuilder::stroke(px(1.));
+    rim.move_to(at(i, flare));
+    rim.line_to(at(i, h - r));
+    rim.cubic_bezier_to(at(r, h - i), at(i, h - r + ki), at(r - ki, h - i));
+    rim.line_to(at(w - r, h - i));
+    rim.cubic_bezier_to(at(w - i, h - r), at(w - r + ki, h - i), at(w - i, h - r + ki));
+    rim.line_to(at(w - i, flare));
+    (fill.build().ok(), rim.build().ok())
+}
+
+/// What the bar says of where a dictation goes: the agent, a terminal where Enter
+/// would run it, or the app. `None` when it cannot tell.
+fn destination(place: Place, agent: Option<&str>, app: Option<String>) -> Option<String> {
+    match place {
+        Place::Agent => Some(match agent {
+            Some("claude") => "Claude Code".into(),
+            Some("codex") => "Codex".into(),
+            Some("grok") => "Grok".into(),
+            Some("opencode") => "OpenCode".into(),
+            _ => t!("going.agent").into(),
+        }),
+        Place::Shell => Some(t!("going.shell").into()),
+        Place::App => app,
+    }
 }
 
 type Shortcut = (Modifiers, Code, &'static [&'static str]);
@@ -461,11 +491,24 @@ pub struct Island {
     frame_of_rest: u32,
     dictate: Option<(HotKey, &'static [&'static str])>,
     ask: Option<(HotKey, &'static [&'static str])>,
-    _hotkeys: Option<GlobalHotKeyManager>,
+    paste_last: Option<(HotKey, &'static [&'static str])>,
+    /// Escape cancels, but only while something is recorded: other apps keep it.
+    escape: Option<HotKey>,
+    hotkeys: Option<GlobalHotKeyManager>,
+    /// The last dictation written, to write it again. In memory only.
+    last_written: Option<String>,
+    /// The sound that says the microphone listens was played.
+    pinged: bool,
+    /// Where the dictation will land, told while the user speaks. Found on another
+    /// thread: a terminal takes a moment to read.
+    going: Arc<Mutex<Option<String>>>,
 }
 
 impl Island {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // First: everything below speaks the language of the settings.
+        let (config, problem) = Config::load();
+        i18n::choose(&config.interface);
         // The first free shortcut wins: another program may already own one.
         let key_input = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder(t!("key.paste")));
         cx.subscribe_in(&key_input, window, |this, _, event: &InputEvent, window, cx| {
@@ -484,7 +527,7 @@ impl Island {
             (Modifiers::CONTROL | Modifiers::ALT, Code::KeyM, &["Ctrl", "Alt", "M"]),
             (Modifiers::CONTROL | Modifiers::SHIFT, Code::F10, &["Ctrl", "Maj", "F10"]),
         ];
-        let hotkeys = GlobalHotKeyManager::new().map_err(|err| journal::note(format!("raccourcis: {err}"))).ok();
+        let hotkeys = GlobalHotKeyManager::new().map_err(|err| journal::note(t!("journal.no_hotkeys", error = err))).ok();
         let first_free = |candidates: &[Shortcut]| {
             let manager = hotkeys.as_ref()?;
             candidates.iter().find_map(|(mods, code, label)| {
@@ -492,13 +535,17 @@ impl Island {
                 manager.register(hotkey).is_ok().then_some((hotkey, *label))
             })
         };
-        let (dictate, ask) = (first_free(&dictate), first_free(&ask));
+        let paste_last: [Shortcut; 2] = [
+            (Modifiers::ALT | Modifiers::SHIFT, Code::KeyZ, &["Alt", "Maj", "Z"]),
+            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyV, &["Ctrl", "Alt", "V"]),
+        ];
+        let (dictate, ask, paste_last) = (first_free(&dictate), first_free(&ask), first_free(&paste_last));
         if dictate.is_none() {
-            journal::note("aucun raccourci libre pour dicter");
+            journal::note(t!("journal.no_free_shortcut"));
         }
 
         let tooltip =
-            dictate.map_or("Murmure".to_string(), |(_, keys)| format!("Murmure : {} pour dicter", keys.join(" + ")));
+            dictate.map_or("Notchvox".to_string(), |(_, keys)| t!("tray.tooltip", keys = keys.join(" + ")));
         let tray = Tray::new(&tooltip).map_err(|err| journal::note(t!("tray.unavailable", error = err))).ok();
 
         let hwnd = Hwnd::from_window(window);
@@ -507,7 +554,7 @@ impl Island {
         }
         let glass = hwnd.and_then(|h| {
             Glass::new(h.hwnd())
-                .map_err(|err| journal::note(format!("effet verre indisponible: {err}")))
+                .map_err(|err| journal::note(t!("journal.no_glass", error = err)))
                 .ok()
                 .map(Rc::new)
         });
@@ -526,9 +573,7 @@ impl Island {
         })
         .detach();
 
-        let (config, problem) = Config::load();
-        i18n::choose(&config.interface);
-        let language = std::env::var("MURMURE_LANG").unwrap_or_else(|_| "fr-FR".into());
+        let language = std::env::var("NOTCHVOX_LANG").unwrap_or_else(|_| "fr-FR".into());
         let mut island = Self {
             phase: Phase::Idle,
             hovered: false,
@@ -569,15 +614,21 @@ impl Island {
             frame_of_rest: 0,
             dictate,
             ask,
-            _hotkeys: hotkeys,
+            paste_last,
+            escape: None,
+            hotkeys,
+            last_written: None,
+            pinged: false,
+            going: Arc::default(),
         };
         island.apply_demo();
         island.look_for_assistants(cx);
         if orca::installed() {
             island.look_for_agents(cx);
         }
-        match std::env::var("MURMURE_DEMO").as_deref() {
-            Ok("window") => island.open_window(Page::Settings, None, cx),
+        match std::env::var("NOTCHVOX_DEMO").as_deref() {
+            Ok("window" | "window-wide" | "window-privacy") => island.open_window(Page::Settings, None, cx),
+            Ok("welcome") => island.open_window(Page::Welcome, None, cx),
             Ok(demo) if demo.starts_with("talk") => {
                 let talk = window::demo_talks(demo);
                 if demo == "talk-voice" {
@@ -603,17 +654,21 @@ impl Island {
             }
             _ => {}
         }
-        if std::env::var_os("MURMURE_DEBUG").is_some() {
+        if std::env::var_os("NOTCHVOX_DEBUG").is_some() {
             journal::keep_sound(true);
             island.open_window(Page::Diagnostic, None, cx);
+        } else if !island.demo && !places::read().welcomed {
+            // Once: closed without a word, it stays in Réglages.
+            places::change(|places| places.welcomed = true);
+            island.open_window(Page::Welcome, None, cx);
         }
         island
     }
 
-    /// `MURMURE_DEMO=hover|menu|listening|transcribing|silence|settings|key|window|talk|diagnostic` opens the island in that
+    /// `NOTCHVOX_DEMO=hover|menu|listening|transcribing|silence|settings|key|window|talk|diagnostic` opens the island in that
     /// state with sample content, to check the design without speaking.
     fn apply_demo(&mut self) {
-        let Ok(demo) = std::env::var("MURMURE_DEMO") else { return };
+        let Ok(demo) = std::env::var("NOTCHVOX_DEMO") else { return };
         self.demo = true;
         history::stay_in_memory();
         match demo.as_str() {
@@ -659,6 +714,10 @@ impl Island {
             }
             "listening" => {
                 self.phase = Phase::Listening;
+                self.mode = Some(Mode::Dictation);
+                if let Ok(mut going) = self.going.lock() {
+                    *going = Some("Claude Code".into());
+                }
                 self.heard = "Quel temps fera-t-il demain à Lyon".into();
                 self.levels = (0..BAR_COUNT).map(|i| (i as f32 * 0.7).sin().abs() * 0.8).collect();
             }
@@ -670,7 +729,7 @@ impl Island {
                 let microphone = |name: &str, kind, default| Microphone { name: name.into(), kind, default };
                 self.settings = Some(Settings::new(
                     vec![
-                        microphone("Casque (AirPods Pro de kevin - Find My)", Kind::Wireless, true),
+                        microphone("Casque (AirPods Pro de Camille - Find My)", Kind::Wireless, true),
                         microphone("Microphone (Elgato Wave Go)", Kind::Usb, false),
                     ],
                     [false, false, true],
@@ -733,6 +792,19 @@ impl Island {
 
         while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
             let is = |shortcut: &Option<(HotKey, _)>| shortcut.as_ref().is_some_and(|(h, _)| h.id() == event.id());
+            let pressed = event.state() == HotKeyState::Pressed;
+            if self.escape.is_some_and(|h| h.id() == event.id()) {
+                if pressed {
+                    self.cancel(cx);
+                }
+                continue;
+            }
+            if is(&self.paste_last) {
+                if pressed {
+                    self.write_last_again(cx);
+                }
+                continue;
+            }
             let dictate = is(&self.dictate);
             if !dictate && !is(&self.ask) {
                 continue;
@@ -742,6 +814,7 @@ impl Island {
                 HotKeyState::Released => self.shortcut_up(cx),
             }
         }
+        self.hold_escape();
         while let Some(down) = self.mouse.try_recv() {
             if down {
                 self.shortcut_down(true, cx);
@@ -807,6 +880,12 @@ impl Island {
             self.complain(no_microphone());
             cx.notify();
         }
+        if self.phase == Phase::Listening && !self.pinged && self.meter.live() {
+            self.pinged = true;
+            if self.voice.config().sounds && !self.demo {
+                cue::listening();
+            }
+        }
         if self.phase == Phase::Listening {
             self.levels.pop_front();
             self.levels.push_back(self.meter.level());
@@ -852,13 +931,14 @@ impl Island {
         if Some(placed) != self.placed {
             let initial = self.placed.is_none();
             self.placed = Some(placed);
-            let edge = self.edge();
+            let (edge, pill) = (self.edge(), self.is_pill());
             // Win32 calls run on another thread: made from here, inside a GPUI
             // update, the messages they send would arrive re-entrantly.
             if let Some(h) = self.hwnd {
                 std::thread::spawn(move || {
                     match edge {
                         Some(edge) if initial => h.weld(edge, WINDOW_SIZE.0, WINDOW_SIZE.1),
+                        None if initial && pill => h.place(h.bottom_centre(), WINDOW_SIZE.0, WINDOW_SIZE.1),
                         None if initial => h.place(h.anchor(true), WINDOW_SIZE.0, WINDOW_SIZE.1),
                         _ => {}
                     }
@@ -929,8 +1009,12 @@ impl Island {
                 self.heard_question(text, cx);
                 return;
             }
-            voice::Event::Written { to, sent, shell } => {
+            voice::Event::Written { to, sent, shell, text } => {
                 self.end_voice();
+                // « Envoie » said alone wrote nothing new.
+                if !text.is_empty() {
+                    self.last_written = Some(text);
+                }
                 self.written(to, sent, shell);
             }
             voice::Event::Warning(message) => {
@@ -1333,8 +1417,77 @@ impl Island {
     }
 
     /// Their names and keys, as they could be registered.
-    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 2] {
-        [(t!("bar.dictate"), self.dictate.map(|(_, keys)| keys)), (t!("bar.ask"), self.ask.map(|(_, keys)| keys))]
+    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 3] {
+        [
+            (t!("bar.dictate"), self.dictate.map(|(_, keys)| keys)),
+            (t!("bar.ask"), self.ask.map(|(_, keys)| keys)),
+            (t!("bar.paste_last"), self.paste_last.map(|(_, keys)| keys)),
+        ]
+    }
+
+    pub fn set_sounds(&mut self, on: bool) {
+        self.voice.edit(|config| config.sounds = on);
+        self.remember("sounds", on);
+    }
+
+    /// Finds where the dictation will land, for the bar to say it while the user speaks.
+    fn tell_where(&self, to: Option<&Agent>) {
+        let going = self.going.clone();
+        if let Some(agent) = to {
+            if let Ok(mut going) = going.lock() {
+                *going = Some(agent.label());
+            }
+            return;
+        }
+        let app = self.demo.then(|| "Slack".to_string()).or_else(|| self.writes_in.as_ref().map(|(_, name)| name.clone()));
+        std::thread::spawn(move || {
+            let (place, agent) = place::destination(false);
+            let said = destination(place, agent, app);
+            if let Ok(mut going) = going.lock() {
+                *going = said;
+            }
+        });
+    }
+
+    fn going(&self) -> Option<String> {
+        self.going.lock().ok().and_then(|going| going.clone())
+    }
+
+    /// Escape is taken from the other apps only while a recording can be cancelled.
+    /// The window has its own, for what it records.
+    fn hold_escape(&mut self) {
+        let Some(manager) = &self.hotkeys else { return };
+        let wanted = self.phase != Phase::Idle && !self.to_window;
+        match (wanted, self.escape) {
+            (true, None) => {
+                let key = HotKey::new(None, Code::Escape);
+                self.escape = manager.register(key).is_ok().then_some(key);
+            }
+            (false, Some(key)) => {
+                let _ = manager.unregister(key);
+                self.escape = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// The last dictation, written again where the user is now: it went to the wrong
+    /// place, or the app lost it.
+    fn write_last_again(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Idle {
+            return;
+        }
+        let Some(text) = self.last_written.clone() else {
+            self.notice = Some(Notice::text(t!("last.none")));
+            cx.notify();
+            return;
+        };
+        let config = self.voice.config().clone();
+        std::thread::spawn(move || {
+            if let Err(err) = voice::type_in(&text, &config) {
+                journal::note(t!("last.failed", error = format_args!("{err:#}")));
+            }
+        });
     }
 
     /// The ordinary window; brought to the front when it is already there.
@@ -1572,10 +1725,16 @@ impl Island {
     /// The edge it is welded to. `None` when it floats.
     fn edge(&self) -> Option<Edge> {
         match self.voice.config().bar.as_str() {
-            "floating" => None,
+            "floating" | "pill" => None,
             "bottom" => Some(Edge::Bottom),
             _ => Some(Edge::Top),
         }
+    }
+
+    /// A small dark pill in the middle, just above the taskbar, that never moves: the
+    /// way most dictation apps show themselves.
+    fn is_pill(&self) -> bool {
+        self.voice.config().bar == "pill"
     }
 
     /// Nothing to show until it is used.
@@ -1634,11 +1793,18 @@ impl Island {
         self.listen(cx);
         self.mode = Some(mode);
         let to = self.target.clone().filter(|_| mode == Mode::Dictation);
+        if mode == Mode::Dictation {
+            self.tell_where(to.as_ref());
+        }
         self.voice.start(mode, self.meter.record(), to);
     }
 
     fn listen(&mut self, cx: &mut Context<Self>) {
         self.phase = Phase::Listening;
+        self.pinged = false;
+        if let Ok(mut going) = self.going.lock() {
+            *going = None;
+        }
         self.settings = None;
         self.over = None;
         self.mode = None;
@@ -1729,7 +1895,8 @@ impl Island {
 
     /// Left mouse down on the island's background drags the window.
     fn drag(&self) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
-        let (hwnd, edge) = (self.hwnd, self.edge());
+        // The pill stays where it is.
+        let (hwnd, edge) = (self.hwnd.filter(|_| !self.is_pill()), self.edge());
         move |_, _, _| {
             if let Some(h) = hwnd {
                 h.start_drag(edge);
@@ -1794,6 +1961,19 @@ impl Island {
     /// it later comes on top.
     fn skin(&self, body: Div, radius: f32, fill: Background) -> Div {
         let body = body.relative().border_1();
+        if self.is_pill() {
+            // Solid, not glass: it must read the same over any window.
+            let glass = self.glass.clone();
+            let no_glass = canvas(
+                move |_, _, _| {
+                    if let Some(glass) = &glass {
+                        glass.set_shape(0., 0., 0., 0., 0.);
+                    }
+                },
+                |_, _, _, _| {},
+            );
+            return body.rounded(px(radius)).bg(rgba(color::PILL_SOLID)).border_color(rgba(color::RIM)).child(no_glass);
+        }
         let Some(edge) = self.edge() else {
             return body.rounded(px(radius)).bg(fill).border_color(rgba(color::EDGE)).child(self.glass(radius));
         };
@@ -2541,20 +2721,36 @@ impl Island {
 
     fn render_listening(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dictation = self.mode == Some(Mode::Dictation);
+        let going = self.going().filter(|_| dictation);
+        // The latest words matter most: with the place beside them, fewer of the first.
+        let room = if going.is_some() { 26 } else { 38 };
         let middle = div().flex_1().min_w_0().flex().items_center().justify_center().gap(px(10.));
         let middle = if !self.meter.live() && !self.demo {
             // No bars before the sound: moving bars would say "speak now".
             middle.text_color(rgb(color::MUTED_FG)).child(t!("bar.starting"))
         } else if self.heard.is_empty() {
-            middle.child(self.bars(if dictation { color::ACCENT } else { color::FOREGROUND }))
+            // White in the pill; blue elsewhere for a dictation.
+            middle.child(self.bars(if dictation && !self.is_pill() { color::ACCENT } else { color::FOREGROUND }))
         } else {
             middle
                 .child(self.live_mark())
-                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(tail(&self.heard, 38)))
+                .child(div().min_w_0().overflow_hidden().whitespace_nowrap().child(tail(&self.heard, room)))
         };
+        let going = going.map(|going| {
+            div()
+                .flex_none()
+                .max_w(px(150.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.))
+                .text_color(rgb(color::MUTED_FG))
+                .child(format!("→ {going}"))
+        });
         self.pill(PILL_W)
             .child(Self::icon_button_sized("cancel", ICON_X, false, 34., cx.listener(|this, _, _, cx| this.cancel(cx))))
-            .child(middle)
+            .child(middle.min_w_0().overflow_hidden())
+            .children(going)
             .child(Self::icon_button_sized(
                 "stop",
                 ICON_STOP,
@@ -2694,7 +2890,16 @@ impl Render for Island {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would come along.
-    use super::{Duration, Instant, Notice, no_microphone, short_name, tail};
+    use super::{Duration, Instant, Notice, Place, destination, no_microphone, short_name, tail};
+
+    #[test]
+    fn the_bar_says_where_the_words_go() {
+        assert_eq!(destination(Place::Agent, Some("claude"), None).as_deref(), Some("Claude Code"));
+        assert_eq!(destination(Place::Agent, None, None).as_deref(), Some("un agent"));
+        assert_eq!(destination(Place::Shell, None, Some("Windows Terminal".into())).as_deref(), Some("terminal, sans Entrée"));
+        assert_eq!(destination(Place::App, None, Some("Slack".into())).as_deref(), Some("Slack"));
+        assert_eq!(destination(Place::App, None, None), None);
+    }
 
     #[test]
     fn notices_leave_after_reading_time() {
@@ -2709,7 +2914,7 @@ mod tests {
 
     #[test]
     fn microphones_have_short_names() {
-        assert_eq!(short_name("Casque (AirPods Pro de kevin - Find My)"), "AirPods Pro de kevin");
+        assert_eq!(short_name("Casque (AirPods Pro de Camille - Find My)"), "AirPods Pro de Camille");
         assert_eq!(short_name("Microphone (2- Elgato Wave Go)"), "Elgato Wave Go");
         assert_eq!(short_name("Entrée ligne"), "Entrée ligne");
     }

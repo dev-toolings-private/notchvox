@@ -115,7 +115,8 @@ impl Chat {
             question,
             wave: VecDeque::from(vec![0.0; WAVE]),
             scroll,
-            picking: None,
+            // `NOTCHVOX_DEMO=talk-picking` opens the choice of a model, to check it.
+            picking: std::env::var("NOTCHVOX_DEMO").is_ok_and(|demo| demo == "talk-picking").then_some(0),
             listing: false,
             pick_focus: cx.focus_handle(),
             slid: None,
@@ -1348,17 +1349,40 @@ impl Control {
     }
 }
 
-/// The mark of an assistant, by its id. A key or a server has a plain icon.
-fn logo(id: &str, size: f32) -> Svg {
-    let (path, tint) = match id {
+/// The mark of an assistant, by its id: its maker's, shown only to say who answers. One
+/// that has none here gets its initials in a small tile.
+fn logo(id: &str, size: f32) -> Div {
+    let tile = div().flex_none().h(px(size)).min_w(px(size)).flex().items_center().justify_center();
+    if let Some((path, tint)) = picture(id) {
+        return tile.child(svg().path(path).size(px(size)).text_color(tint));
+    }
+    tile.px(px(size * 0.14))
+        .rounded(px(size * 0.28))
+        .bg(ink(0.12))
+        .text_size(px(size * 0.56))
+        .line_height(px(size))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(ink(0.92))
+        .child(initials(id))
+}
+
+fn picture(id: &str) -> Option<(&'static str, Rgba)> {
+    Some(match id {
         "claude" => ("logos/claude.svg", rgb(0xd97757)),
         "codex" | "openai" => ("logos/openai.svg", ink(0.95)),
         "grok" => ("logos/grok.svg", ink(0.95)),
         "opencode" => ("logos/opencode.svg", ink(0.95)),
         "serveur" => ("icons/server.svg", ink(0.8)),
-        _ => ("icons/key-round.svg", ink(0.8)),
-    };
-    svg().path(path).flex_none().size(px(size)).text_color(tint)
+        _ => return None,
+    })
+}
+
+fn initials(id: &str) -> &'static str {
+    match id {
+        "mistral" => "M",
+        "groq" => "Gq",
+        _ => "?",
+    }
 }
 
 /// An answer only remembers the name of its model.
@@ -1379,7 +1403,7 @@ fn site(url: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
-/// Sample conversations for `MURMURE_DEMO=talk…`, and the one to show.
+/// Sample conversations for `NOTCHVOX_DEMO=talk…`, and the one to show.
 pub fn demo_talks(demo: &str) -> Option<String> {
     use crate::agent::{Conversation, Reply, Source};
 
@@ -1463,12 +1487,15 @@ Le domaine ne dépend de personne."##;
 
 #[cfg(test)]
 mod tests {
-    use super::{logo_of_model, short, site};
+    use super::{ASSISTANTS, initials, logo_of_model, picture, short, site};
 
     #[test]
     fn a_model_is_known_by_its_mark() {
         assert_eq!((short("Claude Opus 5.5"), logo_of_model("Claude Opus 5.5")), ("Opus 5.5", Some("claude")));
         assert_eq!((short("Gemma"), logo_of_model("Gemma")), ("Gemma", None));
+        // Every assistant has a mark: a picture, or initials of its own.
+        assert!(ASSISTANTS.iter().all(|a| picture(a.id).is_some() || initials(a.id) != "?"));
+        assert!(picture("mistral").is_none() && initials("mistral") != initials("groq"));
     }
 
     #[test]

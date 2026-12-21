@@ -1,6 +1,6 @@
 //! Speech-to-text for one recording, by one of two ways:
 //! - a cloud provider the user gave a key to (`cloud.rs`), at the end of it;
-//! - our own server (the `murmure-voice` repository: Parakeet, then Gemma that
+//! - our own server (a separate program: Parakeet, then Gemma that
 //!   cleans the text up), while the user speaks. It also steps in when the
 //!   provider fails.
 //!
@@ -68,6 +68,8 @@ pub enum Event {
         sent: bool,
         /// In a terminal where no agent was seen: Enter may run it.
         shell: bool,
+        /// What was written. Empty when « envoie » was said alone.
+        text: String,
     },
     /// Nothing to write: silence, or a key brushed by mistake.
     Nothing,
@@ -356,7 +358,7 @@ fn session(
             }
         }
     }
-    Ok(Event::Written { to: by.to.cloned(), sent, shell })
+    Ok(Event::Written { to: by.to.cloned(), sent, shell, text })
 }
 
 /// Writes where the user is writing. `true` when that is a bare terminal: there the
@@ -408,7 +410,7 @@ fn by_cloud(
     }
     let start = Instant::now();
     // Untidy words are better than none.
-    let text = cloud.clean(&words, app, dictionary).unwrap_or_else(|err| {
+    let text = cloud.clean(&words, app, &config.language, dictionary).unwrap_or_else(|err| {
         journal::note(t!("journal.not_cleaned", error = format_args!("{err:#}")));
         words.clone()
     });

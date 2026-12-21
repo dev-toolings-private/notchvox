@@ -1,4 +1,4 @@
-//! A drawing on its own, as large as the screen lets it: a window of Murmure, with the
+//! A drawing on its own, as large as the screen lets it: a window of Notchvox, with the
 //! same glass. Escape closes it.
 
 use std::sync::Arc;
@@ -31,8 +31,8 @@ pub fn open(image: Arc<Image>, size: (f32, f32), cx: &mut App) {
             ..Default::default()
         }),
         window_background: win::background(),
-        focus: std::env::var_os("MURMURE_DEMO").is_none(),
-        app_id: Some("murmure".into()),
+        focus: std::env::var_os("NOTCHVOX_DEMO").is_none(),
+        app_id: Some("notchvox".into()),
         ..Default::default()
     };
     let opening = gpui_kit::open_window(options, cx, move |window, cx| {

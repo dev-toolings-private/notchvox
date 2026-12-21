@@ -33,8 +33,8 @@ unknown_error = "erreur inconnue"
 no_message = "aucun message"
 temp_folder = "dossier temporaire"
 lost = "la conversation est perdue, recommence-la"
-limits = "il n'a pas accepté les limites de Murmure"
-codex_unsafe = "Murmure ne sait pas empêcher cette version de Codex de lire tes fichiers. Choisis un autre assistant"
+limits = "il n'a pas accepté les limites de Notchvox"
+codex_unsafe = "Notchvox ne sait pas empêcher cette version de Codex de lire tes fichiers. Choisis un autre assistant"
 opencode_silent = "OpenCode n'a pas répondu"
 refuses = "il refuse de répondre à cette question"
 empty = "sa réponse est vide"
@@ -43,6 +43,7 @@ stopped = "il s'est arrêté"
 no_session = "l'agent n'a pas ouvert de conversation"
 
 [bar]
+paste_last = "Recoller la dernière dictée"
 transcribing_by = "{name} transcrit"
 dictate = "Dicter"
 ask = "Poser une question"
@@ -122,6 +123,10 @@ free = "Gratuits"
 older = "Versions précédentes"
 
 [journal]
+no_hotkeys = "raccourcis indisponibles : {error}"
+no_free_shortcut = "aucun raccourci libre pour dicter"
+no_glass = "effet verre indisponible : {error}"
+startup_failed = "démarrage avec Windows non changé : {error}"
 talks_unreadable = "conversations gardées illisibles : {error}"
 talk_not_kept = "conversation non gardée : {error}"
 talk_not_erased = "conversation non effacée : {error}"
@@ -235,15 +240,49 @@ top = "Île en haut"
 top_says = "Une languette au bord de l'écran, qui s'ouvre quand tu passes dessus. Glisse-la le long du bord."
 bottom = "Île en bas"
 bottom_says = "La même, posée sur la barre des tâches."
+pill = "Pilule"
+pill_says = "Une petite pilule sombre au milieu, juste au-dessus de la barre des tâches. Elle ne bouge pas."
 floating = "Flottante"
 floating_says = "Une petite bulle de verre, où tu veux sur l'écran."
 hidden = "Cachée"
 hidden_says = "Rien à l'écran. Elle sort en haut quand tu dictes ou poses une question avec le clavier ou la souris."
 
+[going]
+agent = "un agent"
+shell = "terminal, sans Entrée"
+
+[last]
+none = "Aucune dictée à recoller depuis le lancement de Notchvox."
+failed = "dernière dictée non recollée : {error}"
+
+[sound]
+title = "Son quand le micro écoute"
+says = "Un petit son te dit que tu peux parler. Avec un casque Bluetooth, le micro met une à trois secondes à s'ouvrir."
+
+[welcome]
+title = "Bienvenue dans Notchvox"
+says = "Dicte dans n'importe quelle app de Windows, et pose tes questions à voix haute. Trois choix, et c'est prêt."
+voice = "1. Qui écrit ta voix"
+ready = "Prêt : {name} écrit ta voix."
+not_ready = "Rien n'écrit encore ta voix : colle une clé API, ou allume ton serveur."
+microphone = "2. Ton micro"
+keys = "3. Tes raccourcis"
+try = "4. Essaie"
+try_says = "Ouvre le Bloc-notes, appuie sur {keys}, dis une phrase, puis réappuie."
+notepad = "Ouvrir le Bloc-notes"
+later = "Tout se retrouve ensuite dans Réglages."
+done = "C'est parti"
+
+[startup]
+group = "Démarrage"
+title = "Lancer avec Windows"
+says = "Notchvox s'ouvre tout seul quand tu te connectes à ta session."
+
 [privacy]
 app = "Donner le nom de l'app active"
 app_says = "Le nettoyage s'adapte à Slack, à un e-mail ou à du code."
 text = "Donner le texte autour du curseur"
+text_needs_app = "Seulement avec le nom de l'app : c'est par lui que Notchvox écarte les gestionnaires de mots de passe et les terminaux."
 text_says = "Les noms sont écrits comme dans ta page. Seul ton serveur le reçoit, jamais un fournisseur cloud."
 
 [send]
@@ -254,7 +293,7 @@ click_says = "Le texte s'écrit, puis un bouton « Envoyer » apparaît dans la 
 voice = "À la voix"
 voice_says = "Finis par « envoie » après une petite pause. Dis « envoie » tout seul pour envoyer ce qui est déjà écrit."
 direct = "Direct"
-direct_says = "Murmure appuie sur Entrée dès que le texte est écrit, dans toutes les apps. Dans un terminal, celui d'Orca compris, seulement s'il y voit un agent comme Claude."
+direct_says = "Notchvox appuie sur Entrée dès que le texte est écrit, dans toutes les apps. Dans un terminal, celui d'Orca compris, seulement s'il y voit un agent comme Claude."
 now = "Envoyer"
 written = "C'est écrit."
 written_shell = "C'est écrit dans un terminal. Relis avant d'envoyer : ça peut lancer une commande."
@@ -288,6 +327,11 @@ too_old = "ton serveur ne sait pas encore répondre aux questions : mets-le à j
 empty = "ton serveur a renvoyé une réponse vide"
 
 [settings]
+general = "Général"
+voice = "Voix"
+assistant = "Assistant"
+keys = "Clavier et souris"
+keys_short = "Clavier"
 not_kept = "Ce choix ne sera pas retenu au prochain lancement : {error}"
 
 [speech]
@@ -337,11 +381,11 @@ on_silence = "La question part quand tu te tais"
 paste_in = "Coller dans {name}"
 erase_sure = "Effacer ?"
 keep = "Garder les conversations"
-keep_says = "Sur ce PC seulement. Sans cela, les nouvelles disparaissent quand tu quittes Murmure."
+keep_says = "Sur ce PC seulement. Sans cela, les nouvelles disparaissent quand tu quittes Notchvox."
 count = "Conversations dans la liste : {count}."
 erase_all = "Tout effacer"
 erase_all_sure = "Effacer pour de bon"
-too_recent = "le fichier vient d'une version plus récente de Murmure"
+too_recent = "le fichier vient d'une version plus récente de Notchvox"
 
 [test]
 mute = "Ce micro ne répond pas. Vérifie qu'il est connecté à ce PC."
@@ -350,9 +394,10 @@ start = "Tester le micro"
 stop = "Arrêter"
 
 [tray]
+tooltip = "Notchvox : {keys} pour dicter"
 unavailable = "icône près de l'horloge indisponible : {error}"
-open = "Ouvrir Murmure"
-quit = "Quitter Murmure"
+open = "Ouvrir Notchvox"
+quit = "Quitter Notchvox"
 
 [voice]
 cloud = "Ta voix part chez {name}, qui la transcrit et nettoie le texte."

@@ -1082,7 +1082,7 @@ impl DirectXRenderPipelines {
 impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
-        // MURMURE PATCH: topmost (upstream: false), which frees the layer below
+        // NOTCHVOX PATCH: topmost (upstream: false), which frees the layer below
         // GPUI's content for the blurred glass (see src/glass.rs).
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;

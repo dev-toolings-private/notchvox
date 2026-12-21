@@ -4735,30 +4735,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
-name = "murmure"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arboard",
- "cpal",
- "global-hotkey",
- "gpui-kit",
- "raw-window-handle",
- "rusqlite",
- "serde",
- "serde_json",
- "toml 1.2.3+spec-1.1.0",
- "tray-icon",
- "tungstenite",
- "ureq",
- "windows 0.101.0",
- "windows-core 0.101.0",
- "windows-numerics 0.101.0",
- "windows-version",
- "winresource",
-]
-
-[[package]]
 name = "naga"
 version = "31.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4868,6 +4844,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b11ce00d2594068e8a27c9146fdc5cf9f3ac38eb42c7cd34d05fea618873ac9f"
 dependencies = [
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "notchvox"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "cpal",
+ "global-hotkey",
+ "gpui-kit",
+ "raw-window-handle",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "toml 1.2.3+spec-1.1.0",
+ "tray-icon",
+ "tungstenite",
+ "ureq",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+ "windows-numerics 0.101.0",
+ "windows-version",
+ "winresource",
 ]
 
 [[package]]

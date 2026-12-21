@@ -436,6 +436,11 @@ impl Hwnd {
                 }
             }
         }
+        self.bottom_centre()
+    }
+
+    /// Just above the taskbar, in the middle of the screen.
+    pub fn bottom_centre(self) -> (i32, i32) {
         let work = self.work_area();
         ((work.left + work.right) / 2, work.bottom - (BOTTOM_MARGIN * self.scale()).round() as i32)
     }

@@ -1,4 +1,4 @@
-//! Murmure's ordinary window: the conversations (`chat.rs`), every setting, and a
+//! Notchvox's ordinary window: the conversations (`chat.rs`), every setting, and a
 //! Diagnostic page that follows the last dictation step by step. The island keeps
 //! the state; this shows it.
 //!
@@ -24,7 +24,7 @@ use crate::island::{Action, Aside, Choice, Island, Settings, color};
 use crate::journal::{self, Dictation, seconds};
 use crate::t;
 use crate::win::{self, Hwnd};
-use crate::{history, places, viewer};
+use crate::{history, places, startup, viewer};
 
 // Next to this file, not in a folder of its own.
 #[path = "chat.rs"]
@@ -70,6 +70,61 @@ pub enum Page {
     Talk,
     Settings,
     Diagnostic,
+    /// The first launch.
+    Welcome,
+}
+
+/// The settings come in parts, one page each: in the side when the window is wide, in
+/// tabs above the page when it is a small panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    General,
+    Voice,
+    Assistant,
+    Keys,
+    Privacy,
+}
+
+impl Part {
+    const ALL: [Part; 5] = [Part::General, Part::Voice, Part::Assistant, Part::Keys, Part::Privacy];
+
+    fn name(self) -> &'static str {
+        match self {
+            Part::General => t!("settings.general"),
+            Part::Voice => t!("settings.voice"),
+            Part::Assistant => t!("settings.assistant"),
+            Part::Keys => t!("settings.keys"),
+            Part::Privacy => t!("window.privacy"),
+        }
+    }
+
+    /// In a tab, where room is short.
+    fn short_name(self) -> &'static str {
+        match self {
+            Part::Keys => t!("settings.keys_short"),
+            part => part.name(),
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Part::General => "icons/sliders-horizontal.svg",
+            Part::Voice => "icons/mic.svg",
+            Part::Assistant => "icons/sparkles.svg",
+            Part::Keys => "icons/keyboard.svg",
+            Part::Privacy => "icons/lock.svg",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Part::General => "part-general",
+            Part::Voice => "part-voice",
+            Part::Assistant => "part-assistant",
+            Part::Keys => "part-keys",
+            Part::Privacy => "part-privacy",
+        }
+    }
 }
 
 pub fn open(
@@ -82,15 +137,15 @@ pub fn open(
         window_bounds: Some(bounds(&island, cx)),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         titlebar: Some(TitlebarOptions {
-            title: Some("Murmure".into()),
+            title: Some("Notchvox".into()),
             // Ours: see `title_bar`.
             appears_transparent: true,
             ..Default::default()
         }),
         window_background: win::background(),
         // A demo is looked at by a script: it must not take the keyboard from someone typing.
-        focus: std::env::var_os("MURMURE_DEMO").is_none(),
-        app_id: Some("murmure".into()),
+        focus: std::env::var_os("NOTCHVOX_DEMO").is_none(),
+        app_id: Some("notchvox".into()),
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| cx.new(|cx| Control::new(island, page, talk, window, cx)))
@@ -106,7 +161,7 @@ fn bounds(island: &WeakEntity<Island>, cx: &App) -> WindowBounds {
             return WindowBounds::Windowed(bounds);
         }
     }
-    let demo = std::env::var("MURMURE_DEMO").unwrap_or_default();
+    let demo = std::env::var("NOTCHVOX_DEMO").unwrap_or_default();
     let wanted = if demo.ends_with("-wide") { (1200.0, 768.0) } else { SIZE };
     let Some(room) = cx.primary_display().map(|display| display.visible_bounds()) else {
         return WindowBounds::centered(None, size(px(wanted.0), px(wanted.1)), cx);
@@ -121,6 +176,8 @@ fn bounds(island: &WeakEntity<Island>, cx: &App) -> WindowBounds {
 pub struct Control {
     island: WeakEntity<Island>,
     page: Page,
+    /// The part of the settings in sight.
+    part: Part,
     settings: Settings,
     key_input: Entity<InputState>,
     /// The microphone test, while it runs.
@@ -143,6 +200,8 @@ pub struct Control {
     on_top: bool,
     /// « Tout effacer » was clicked once.
     erasing_all: bool,
+    /// Notchvox opens at sign-in, as the registry said when last read.
+    starts_with_windows: bool,
     /// It has the keyboard.
     active: bool,
     /// Its place, and the one that was kept.
@@ -181,6 +240,12 @@ impl Control {
         let control = Self {
             island,
             page,
+            // `NOTCHVOX_DEMO=window-privacy` shows that part, to check it without clicking.
+            part: if std::env::var("NOTCHVOX_DEMO").is_ok_and(|demo| demo == "window-privacy") {
+                Part::Privacy
+            } else {
+                Part::General
+            },
             settings: Settings::new(vec![], [false; PROVIDERS.len()]),
             key_input,
             test: None,
@@ -195,6 +260,7 @@ impl Control {
             pinned: !places::read().unpinned,
             on_top: false,
             erasing_all: false,
+            starts_with_windows: startup::is_on(),
             active: false,
             place: [0.0; 4],
             kept: [0.0; 4],
@@ -280,6 +346,8 @@ impl Control {
     fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
         (self.list_open, self.erasing_all) = (false, false);
+        // It may have changed in Task Manager meanwhile.
+        self.starts_with_windows = startup::is_on();
         self.stop_test();
         cx.notify();
     }
@@ -400,7 +468,7 @@ impl Control {
 
     /// Everything but what was said, to send to someone.
     fn report(&self, cx: &App) -> String {
-        let mut report = format!("Murmure {}\n", env!("CARGO_PKG_VERSION"));
+        let mut report = format!("Notchvox {}\n", env!("CARGO_PKG_VERSION"));
         for (name, value) in self.state(cx) {
             report += &format!("{name} : {value}\n");
         }
@@ -459,8 +527,9 @@ impl Control {
             Page::Talk => self.talk_title(),
             Page::Settings => t!("bar.settings").to_string(),
             Page::Diagnostic => t!("window.diagnostic").to_string(),
+            Page::Welcome => "Notchvox".to_string(),
         };
-        let title = if title.is_empty() && !beside { "Murmure".to_string() } else { title };
+        let title = if title.is_empty() && !beside { "Notchvox".to_string() } else { title };
         let shortcut = |id: &'static str, icon: &'static str, page: Page| {
             Self::title_button(id, icon).on_click(cx.listener(move |this, _, window, cx| match page {
                 Page::Talk => this.show_talk(None, window, cx),
@@ -527,6 +596,45 @@ impl Control {
             .child(ends)
     }
 
+    /// The parts of the settings, and the diagnostic, side by side; they scroll sideways
+    /// when the panel is very narrow.
+    fn tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |id: &'static str, name: &'static str, here: bool| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(10.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(px(7.))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .text_color(ink(if here { 1. } else { 0.66 }))
+                .when(here, |s| s.bg(ink(EDGE)))
+                .when(!here, |s| s.hover(|s| s.bg(ink(HOVER))))
+                .child(name)
+        };
+        let parts = Part::ALL.map(|part| {
+            tab(part.id(), part.short_name(), self.page == Page::Settings && self.part == part)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_part(part, cx)))
+        });
+        let diagnostic = tab("part-diagnostic", t!("window.diagnostic"), self.page == Page::Diagnostic)
+            .on_click(cx.listener(|this, _, _, cx| this.show(Page::Diagnostic, cx)));
+        div()
+            .id("tabs")
+            .flex_none()
+            .px(px(14.))
+            .pb(px(8.))
+            .flex()
+            .gap(px(2.))
+            .overflow_x_scroll()
+            .border_b_1()
+            .border_color(ink(HAIRLINE))
+            .children(parts)
+            .child(diagnostic)
+    }
+
     fn title_button(id: &'static str, icon: &'static str) -> Stateful<Div> {
         div()
             .id(id)
@@ -572,29 +680,44 @@ impl Control {
         if open { 1.0 - gone } else { gone }
     }
 
+    /// A line of the side: a page, or a part of the settings.
+    fn side_item(id: &'static str, name: &'static str, icon: &'static str, here: bool) -> Stateful<Div> {
+        div()
+            .id(id)
+            .h(px(32.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .rounded(px(8.))
+            .flex_none()
+            .cursor_pointer()
+            .text_color(ink(if here { 1. } else { 0.72 }))
+            .when(here, |s| s.bg(ink(EDGE)))
+            .when(!here, |s| s.hover(|s| s.bg(ink(HOVER))))
+            .child(svg().path(icon).flex_none().size(px(15.)).text_color(ink(if here { 0.9 } else { DETAIL })))
+            .child(name)
+    }
+
+    /// In the settings, the side lists their parts instead of the conversations.
+    fn in_settings(&self) -> bool {
+        matches!(self.page, Page::Settings | Page::Diagnostic)
+    }
+
+    fn show_part(&mut self, part: Part, cx: &mut Context<Self>) {
+        self.part = part;
+        self.list_open = false;
+        self.show(Page::Settings, cx);
+    }
+
     fn side(&self, wide: bool, cx: &mut Context<Self>) -> Div {
         let (talks, closer) = (self.talk_list(cx), self.side_button(cx));
         let item = |name: &'static str, icon: &'static str, page: Page| {
             let here = self.page == page && (page != Page::Talk || self.chat.is_new());
-            div()
-                .id(name)
-                .h(px(32.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .rounded(px(8.))
-                .flex_none()
-                .cursor_pointer()
-                .text_color(ink(if here { 1. } else { 0.72 }))
-                .when(here, |s| s.bg(ink(EDGE)))
-                .when(!here, |s| s.hover(|s| s.bg(ink(HOVER))))
-                .child(svg().path(icon).flex_none().size(px(15.)).text_color(ink(if here { 0.9 } else { DETAIL })))
-                .child(name)
-                .on_click(cx.listener(move |this, _, window, cx| match page {
-                    Page::Talk => this.show_talk(None, window, cx),
-                    page => this.show(page, cx),
-                }))
+            Self::side_item(name, name, icon, here).on_click(cx.listener(move |this, _, window, cx| match page {
+                Page::Talk => this.show_talk(None, window, cx),
+                page => this.show(page, cx),
+            }))
         };
         let brand = div()
             .h(px(TITLE_H))
@@ -615,10 +738,10 @@ impl Control {
                     .text_size(px(12.5))
                     .text_color(ink(0.66))
                     .child(Island::mark(color::MUTED_FG))
-                    .child("Murmure")
+                    .child("Notchvox")
                     .window_control_area(WindowControlArea::Drag),
             );
-        div()
+        let side = div()
             .w(px(SIDE_W))
             .flex_none()
             .h_full()
@@ -630,7 +753,23 @@ impl Control {
             .border_r_1()
             .border_color(ink(HAIRLINE))
             .children(wide.then_some(brand))
-            .child(div().h(px(6.)).flex_none())
+            .child(div().h(px(6.)).flex_none());
+        if self.in_settings() {
+            let back = Self::side_item("back", t!("talk.list"), "icons/arrow-left.svg", false)
+                .on_click(cx.listener(|this, _, window, cx| this.show_talk(None, window, cx)));
+            let parts = Part::ALL.map(|part| {
+                let here = self.page == Page::Settings && self.part == part;
+                Self::side_item(part.id(), part.name(), part.icon(), here)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_part(part, cx)))
+            });
+            return side
+                .child(back)
+                .child(Self::quiet(t!("bar.settings")).px(px(10.)).pt(px(14.)).pb(px(6.)))
+                .children(parts)
+                .child(div().flex_1())
+                .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic));
+        }
+        side
             .child(item(t!("talk.new"), "icons/square-pen.svg", Page::Talk))
             .child(self.find_field())
             .child(talks)
@@ -749,13 +888,8 @@ impl Control {
             .into_any_element()
     }
 
-    fn settings_page(&self, cx: &mut Context<Self>) -> Div {
-        let Some(island) = self.island.upgrade() else { return div() };
-        let (choices, shortcuts, context) = {
-            let island = island.read(cx);
-            let config = island.voice().config();
-            (island.choices(&self.settings), island.shortcuts(), (config.context_app, config.context_text))
-        };
+    /// Who writes the voice, with the field for a key; the microphones, with their test.
+    fn voice_rows(&self, choices: [Vec<Choice>; 2], cx: &mut Context<Self>) -> (Vec<AnyElement>, Vec<AnyElement>) {
         let [microphones, providers] = choices;
         let rows = |column, list: Vec<Choice>, cx: &mut Context<Self>| {
             list.into_iter().enumerate().map(|(at, c)| self.choice(column, at, c, cx)).collect::<Vec<_>>()
@@ -789,27 +923,6 @@ impl Control {
                 ))
                 .into_any_element(),
         );
-
-        let stays = self.island.upgrade().map(|i| {
-            let config = i.read(cx).voice().config();
-            (!config.keep_mic_open).then_some(config.mic_stays_seconds)
-        });
-        let stay = |seconds: Option<u64>, name: &str, says: &str| Choice {
-            title: name.into(),
-            says: says.into(),
-            picked: stays == Some(seconds),
-            in_use: false,
-            dim: false,
-            aside: Aside::Nothing,
-            action: Action::MicStays(seconds),
-        };
-        let stay = vec![
-            stay(Some(0), t!("stay.no"), t!("stay.no_says")),
-            stay(Some(15), t!("stay.short"), t!("stay.short_says")),
-            stay(Some(60), t!("stay.long"), t!("stay.long_says")),
-            stay(None, t!("stay.always"), t!("stay.always_says")),
-        ];
-        microphones.push(self.segments(t!("stay.title"), stay, None, cx));
 
         if let Some(at) = self.settings.entering {
             let provider = &PROVIDERS[at];
@@ -849,6 +962,115 @@ impl Control {
             providers.push(Self::line().pl(px(42.)).child(message).into_any_element());
         }
 
+        (microphones, providers)
+    }
+
+    /// Each shortcut and its keys, or why it has none.
+    fn shortcut_rows(shortcuts: [(&'static str, Option<&'static [&'static str]>); 3]) -> Vec<AnyElement> {
+        shortcuts
+            .into_iter()
+            .map(|(name, keys)| {
+                let line = Self::line().child(div().flex_1().font_weight(FontWeight::MEDIUM).child(name));
+                match keys {
+                    Some(keys) => {
+                        line.child(div().flex().gap(px(4.)).children(keys.iter().map(|key| Island::kbd(key))))
+                    }
+                    None => line.child(Self::quiet(t!("window.shortcut_taken"))),
+                }
+                .into_any_element()
+            })
+            .collect::<Vec<_>>()
+    }
+
+    /// The first time: who writes the voice, the microphone, the keys, and a try.
+    fn welcome_page(&self, cx: &mut Context<Self>) -> Div {
+        let Some(island) = self.island.upgrade() else { return div() };
+        let (choices, shortcuts, ready) = {
+            let island = island.read(cx);
+            let voice = island.voice();
+            let ready = voice.cloud().map(|c| c.provider.name).or(voice.server_ready().then(|| t!("server.yours")));
+            (island.choices(&self.settings), island.shortcuts(), ready)
+        };
+        let (microphones, mut providers) = self.voice_rows(choices, cx);
+        let (mark, said) = match ready {
+            Some(name) => (color::ACCENT, t!("welcome.ready", name = name)),
+            None => (color::WARNING, t!("welcome.not_ready").to_string()),
+        };
+        providers.insert(
+            0,
+            Self::line().child(div().text_size(px(12.5)).text_color(rgb(mark)).child(said)).into_any_element(),
+        );
+        let keys = shortcuts[0].1.map(|keys| keys.iter().map(|key| i18n::key(key)).collect::<Vec<_>>().join(" + "));
+        let try_it = Self::line()
+            .child(div().flex_1().min_w_0().child(Self::quiet(t!("welcome.try_says", keys = keys.unwrap_or_default()))))
+            .child(Self::button("notepad", t!("welcome.notepad"), false, |_, _, _| {
+                if let Err(err) = std::process::Command::new("notepad.exe").spawn() {
+                    journal::note(format!("notepad: {err}"));
+                }
+            }))
+            .into_any_element();
+        let done = Self::button(
+            "welcome-done",
+            t!("welcome.done"),
+            true,
+            cx.listener(|this, _, window, cx| this.show_talk(None, window, cx)),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(26.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .pt(px(8.))
+                    .child(div().text_size(px(22.)).line_height(px(28.)).font_weight(FontWeight::SEMIBOLD).child(t!("welcome.title")))
+                    .child(Self::quiet(t!("welcome.says"))),
+            )
+            .child(Self::group(t!("welcome.voice"), providers))
+            .child(Self::group(t!("welcome.microphone"), microphones))
+            .child(Self::group(t!("welcome.keys"), Self::shortcut_rows(shortcuts)))
+            .child(Self::group(t!("welcome.try"), vec![try_it]))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(div().flex_1().child(Self::quiet(t!("welcome.later"))))
+                    .child(done),
+            )
+    }
+
+    fn settings_page(&self, cx: &mut Context<Self>) -> Div {
+        let Some(island) = self.island.upgrade() else { return div() };
+        let (choices, shortcuts, context) = {
+            let island = island.read(cx);
+            let config = island.voice().config();
+            (island.choices(&self.settings), island.shortcuts(), (config.context_app, config.context_text))
+        };
+        let (mut microphones, providers) = self.voice_rows(choices, cx);
+        let stays = self.island.upgrade().map(|i| {
+            let config = i.read(cx).voice().config();
+            (!config.keep_mic_open).then_some(config.mic_stays_seconds)
+        });
+        let stay = |seconds: Option<u64>, name: &str, says: &str| Choice {
+            title: name.into(),
+            says: says.into(),
+            picked: stays == Some(seconds),
+            in_use: false,
+            dim: false,
+            aside: Aside::Nothing,
+            action: Action::MicStays(seconds),
+        };
+        let stay = vec![
+            stay(Some(0), t!("stay.no"), t!("stay.no_says")),
+            stay(Some(15), t!("stay.short"), t!("stay.short_says")),
+            stay(Some(60), t!("stay.long"), t!("stay.long_says")),
+            stay(None, t!("stay.always"), t!("stay.always_says")),
+        ];
+        microphones.push(self.segments(t!("stay.title"), stay, None, cx));
+
         let asking = island.read(cx).asking();
         let web = asking.web;
         let this = cx.weak_entity();
@@ -867,28 +1089,19 @@ impl Control {
         }
 
         let (app, text) = context;
-        // The text cannot go without the name: excluded apps are known by it.
-        let set_app = Self::set_context(!app, text && !app, cx.weak_entity());
-        let set_text = Self::set_context(app || !text, !(app && text), cx.weak_entity());
+        // The text never goes without the name: excluded apps are known by it. So while
+        // the name stays here, the text is shown off and cannot be changed, and its own
+        // choice is kept for when the name goes again.
+        let set_app = Self::set_context(!app, text, cx.weak_entity());
+        let set_text = Self::set_context(app, !text, cx.weak_entity());
+        let text_says = if app { t!("privacy.text_says") } else { t!("privacy.text_needs_app") };
         let mut privacy = vec![
             Self::switch("context-app", t!("privacy.app"), t!("privacy.app_says"), app, set_app),
-            Self::switch("context-text", t!("privacy.text"), t!("privacy.text_says"), app && text, set_text),
+            Self::switch_if(app, "context-text", t!("privacy.text"), text_says, app && text, set_text),
         ];
         privacy.extend(self.kept_talks(cx));
 
-        let shortcuts = shortcuts
-            .into_iter()
-            .map(|(name, keys)| {
-                let line = Self::line().child(div().flex_1().font_weight(FontWeight::MEDIUM).child(name));
-                match keys {
-                    Some(keys) => {
-                        line.child(div().flex().gap(px(4.)).children(keys.iter().map(|key| Island::kbd(key))))
-                    }
-                    None => line.child(Self::quiet(t!("window.shortcut_taken"))),
-                }
-                .into_any_element()
-            })
-            .collect::<Vec<_>>();
+        let shortcuts = Self::shortcut_rows(shortcuts);
         let button =
             self.island.upgrade().map(|i| i.read(cx).voice().config().mouse_button.clone()).unwrap_or_default();
         let mouse = |id: &'static str, name: &str, says: &str| Choice {
@@ -919,10 +1132,31 @@ impl Control {
         let bar = vec![
             bar("top", t!("place.top"), t!("place.top_says")),
             bar("bottom", t!("place.bottom"), t!("place.bottom_says")),
+            bar("pill", t!("place.pill"), t!("place.pill_says")),
             bar("floating", t!("place.floating"), t!("place.floating_says")),
             bar("hidden", t!("place.hidden"), t!("place.hidden_says")),
         ];
         let bar = self.segments(t!("place.title"), bar, None, cx);
+        let this = cx.weak_entity();
+        let sounds = self.island.upgrade().is_some_and(|i| i.read(cx).voice().config().sounds);
+        let sound = Self::switch("sounds", t!("sound.title"), t!("sound.says"), sounds, move |on, _, cx| {
+            let on = *on;
+            let _ = this.update(cx, |control, cx| {
+                let _ = control.island.update(cx, |island, _| island.set_sounds(on));
+                cx.notify();
+            });
+        });
+        let this = cx.weak_entity();
+        let start = self.starts_with_windows;
+        let start = Self::switch("startup", t!("startup.title"), t!("startup.says"), start, move |on, _, cx| {
+            if let Err(err) = startup::set(*on) {
+                journal::note(t!("journal.startup_failed", error = format_args!("{err:#}")));
+            }
+            let _ = this.update(cx, |control, cx| {
+                control.starts_with_windows = startup::is_on();
+                cx.notify();
+            });
+        });
         let sends = self.island.upgrade().map(|i| i.read(cx).voice().config().send.clone()).unwrap_or_default();
         let send = |id: &'static str, name: &str, says: &str| Choice {
             title: name.into(),
@@ -986,19 +1220,23 @@ impl Control {
             ),
         ];
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(26.))
-            .child(Self::group(t!("place.group"), vec![bar]))
-            .child(Self::group(t!("menu.microphone"), microphones))
-            .child(Self::group(t!("bar.transcribing"), providers))
-            .child(Self::group(t!("window.questions"), questions))
-            .child(Self::group(t!("window.privacy"), privacy))
-            .child(Self::group(t!("window.shortcuts"), shortcuts).child(Self::quiet(t!("window.shortcuts_says"))))
-            .child(Self::group(t!("send.group"), vec![send]))
-            .child(Self::group(t!("window.language"), vec![languages]))
-            .child(Self::group(t!("window.files"), files))
+        let page = div().flex().flex_col().gap(px(26.));
+        match self.part {
+            Part::General => page
+                .child(Self::group(t!("place.group"), vec![bar, sound]))
+                .child(Self::group(t!("startup.group"), vec![start]))
+                .child(Self::group(t!("window.language"), vec![languages])),
+            Part::Voice => page
+                .child(Self::group(t!("bar.transcribing"), providers))
+                .child(Self::group(t!("menu.microphone"), microphones)),
+            Part::Assistant => page.child(Self::group(t!("window.questions"), questions)),
+            Part::Keys => page
+                .child(Self::group(t!("window.shortcuts"), shortcuts).child(Self::quiet(t!("window.shortcuts_says"))))
+                .child(Self::group(t!("send.group"), vec![send])),
+            Part::Privacy => page
+                .child(Self::group(t!("window.privacy"), privacy))
+                .child(Self::group(t!("window.files"), files)),
+        }
     }
 
     /// The assistant, its model and its effort.
@@ -1239,6 +1477,18 @@ impl Control {
         on: bool,
         set: impl Fn(&bool, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
+        Self::switch_if(true, id, title, detail, on, set)
+    }
+
+    /// A switch that can only be used when `usable`; dimmed otherwise.
+    fn switch_if(
+        usable: bool,
+        id: &'static str,
+        title: &'static str,
+        detail: &'static str,
+        on: bool,
+        set: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    ) -> AnyElement {
         let knob = div().absolute().top(px(2.)).left(px(if on { 18. } else { 2. })).size(px(16.)).rounded_full();
         let track = div()
             .relative()
@@ -1248,17 +1498,14 @@ impl Control {
             .rounded_full()
             .bg(if on { rgb(color::ACCENT) } else { ink(0.2) })
             .child(knob.bg(gpui_kit::white()));
-        Self::line()
-            .id(id)
-            .cursor_pointer()
+        let line = Self::line().id(id).child(
+            div().flex_1().min_w_0().child(div().font_weight(FontWeight::MEDIUM).child(title)).child(Self::quiet(detail)),
+        );
+        if !usable {
+            return line.child(track.opacity(0.4)).into_any_element();
+        }
+        line.cursor_pointer()
             .hover(|s| s.bg(ink(HOVER)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(Self::quiet(detail)),
-            )
             .child(track)
             .on_click(move |_, window, cx| set(&!on, window, cx))
             .into_any_element()
@@ -1447,6 +1694,13 @@ impl Render for Control {
             ),
             Page::Settings => sheet("settings-page", self.settings_page(cx)),
             Page::Diagnostic => sheet("diagnostic-page", self.diagnostic_page(cx)),
+            Page::Welcome => sheet("welcome-page", self.welcome_page(cx)),
+        };
+        // Small, the side is out of sight: the parts are tabs above the page.
+        let page = if self.in_settings() && !wide {
+            div().flex_1().min_h_0().flex().flex_col().child(self.tabs(cx)).child(page).into_any_element()
+        } else {
+            page
         };
         let over = (!wide && out > 0.0).then(|| {
             let close = cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_side(window, cx));

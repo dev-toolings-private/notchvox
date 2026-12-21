@@ -1,7 +1,13 @@
 [package]
-name = "murmure"
+name = "notchvox"
 version = "0.1.0"
 edition = "2024"
+description = "A small voice bar for Windows: dictate into any app or coding agent, and ask questions out loud"
+license = "MIT"
+readme = "README.md"
+keywords = ["dictation", "speech-to-text", "voice", "windows"]
+categories = ["accessibility", "multimedia::audio"]
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"
@@ -16,7 +22,7 @@ toml = "1.2"
 tray-icon = "0.28"
 tungstenite = { version = "0.26", default-features = false, features = ["handshake"] }
 ureq = { version = "3.6.0", features = ["json"] }
-windows = { version = "0.101", features = ["Foundation", "Foundation_Collections", "Globalization", "Media_SpeechRecognition", "Win32_Foundation", "Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Threading", "Win32_Media_Audio", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_UI_Accessibility", "Win32_Security_Credentials", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "UI_Composition", "UI_Composition_Desktop", "System", "Win32_System_WinRT", "Win32_System_WinRT_Composition"] }
+windows = { version = "0.101", features = ["Foundation", "Foundation_Collections", "Globalization", "Media_SpeechRecognition", "Win32_Foundation", "Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Threading", "Win32_Media_Audio", "Win32_System_Diagnostics_ToolHelp", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Console", "Win32_UI_Accessibility", "Win32_Security_Credentials", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Dwm", "UI_Composition", "UI_Composition_Desktop", "System", "Win32_System_WinRT", "Win32_System_WinRT_Composition"] }
 windows-numerics = "0.101.0"
 windows-core = "0.101.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
@@ -25,7 +31,7 @@ windows-version = "0.1.7"
 [build-dependencies]
 winresource = "0.1"
 
-# GPUI's Direct3D renderer with a one-word change ("MURMURE PATCH" in
+# GPUI's Direct3D renderer with a one-word change ("NOTCHVOX PATCH" in
 # directx_renderer.rs): it draws in the window's top composition layer, so the
 # glass can sit in the one below.
 [patch.crates-io]

@@ -1,131 +1,170 @@
-<img src="assets/logo.svg" width="96" alt="Logo de Murmure">
+<img src="assets/logo.svg" width="96" alt="Notchvox logo">
 
-# Murmure
+# Notchvox
 
-Une petite île en haut de l'écran Windows, à la voix :
+English · [Français](README.fr.md)
 
-- **Dicter** : clique là où tu veux écrire (Orca, Claude Code, Slack…), appuie sur **Ctrl + Maj + Espace**, parle, puis réappuie. Le texte nettoyé est collé à cet endroit.
-- **Demander** : appuie sur **Ctrl + Alt + M**, pose ta question, puis réappuie. La réponse arrive dans un petit panneau, sous l'île. Quand ce panneau est devant, Ctrl + Maj + Espace pose aussi une question.
+A small voice bar for Windows. It writes what you say into the app you are in, and it
+knows a coding agent from a shell.
 
-### Placer la barre
+- **Dictate**: click where you want to write (Claude Code, Orca, Slack…), press
+  **Ctrl + Shift + Space**, speak, press again. The tidied text is pasted there.
+- **Ask**: press **Ctrl + Alt + M**, ask your question, press again. The answer comes in
+  a small panel, from the assistant you already use: Claude Code, Codex, Grok or
+  OpenCode, with your own account.
 
-**Réglages → Barre** propose :
+Notchvox is free software under the MIT license. It has no account, no subscription and
+no telemetry: your voice goes to the speech provider you chose, with your own API key,
+or to your own server.
 
-- **Île en haut** (au départ) : une languette noire collée au bord de l'écran. Elle s'ouvre quand la souris s'y arrête.
-- **Île en bas** : la même, posée sur la barre des tâches.
-- **Flottante** : une capsule de verre, où tu veux.
-- **Cachée** : rien à l'écran tant que tu ne dictes pas. Les raccourcis marchent toujours.
+> **Status: 0.1.0, early.** There is no installer yet: you build it from source. The
+> interface is in English and French.
 
-Fais glisser l'île pour la déplacer le long de son bord. Elle disparaît quand une app est en plein écran.
+## What makes it different
 
-### Envoyer le message
+- **It talks to coding agents.** In a terminal, Notchvox first looks for an agent (Claude
+  Code, Codex, Grok, OpenCode). If it sees none, it writes on a single line and never
+  presses Enter by itself: a dictated sentence must not become a command. In Windows
+  Terminal it knows which of your tabs is in sight.
+- **It says where the words will go.** While you speak, the bar shows « → Claude Code »,
+  « → terminal, no Enter » or the app's name. Wrong place? **Esc** cancels.
+- **It writes to an agent you are not looking at.** With Orca,
+  « Write in » lists the agents that run there, on this PC and on your paired servers.
+  Pick one: your dictations go straight to it, whatever app is in front.
+- **Your assistants, your accounts.** Questions are answered by the command-line tools
+  you have installed and signed in to. Notchvox sees no password and no token.
 
-Dans **Réglages → Envoi**, choisis ce qui envoie un message dicté :
+## Requirements
 
-- **Au clic** : le texte s'écrit, puis un bouton « Envoyer » apparaît dans la barre.
-- **À la voix** : finis par « envoie » après une petite pause. « Envoie » tout seul envoie ce qui est déjà écrit.
-- **Direct** : Murmure appuie sur Entrée dès que le texte est écrit.
+- Windows 11 (22H2 or later for the glass effect; Windows 10 is not tested).
+- To build: [Rust](https://rustup.rs) (the nightly toolchain is picked by
+  `rust-toolchain.toml`), the MSVC build tools with the Windows SDK, and optionally
+  `make`.
+- To dictate: an API key from Mistral, Groq or OpenAI, or your own voice server.
 
-Dans un terminal, Murmure regarde d'abord si un agent y tourne (Claude Code, Codex, Grok, OpenCode). S'il n'en voit pas, il écrit sur une seule ligne et n'appuie pas sur Entrée de lui-même : une phrase dictée ne doit pas devenir une commande.
-
-### Parler à un agent d'Orca
-
-Dans le menu de la barre, **Écrire dans** liste les agents qui tournent dans Orca avec leur projet, sur ce PC et sur tes serveurs reliés. Choisis-en un : tes dictées vont droit à lui, même si tu es dans une autre app. Sur « L'app active », le texte va là où est ton curseur, comme toujours.
-
-### Qui répond aux questions
-
-« Automatique » prend le premier disponible, dans cet ordre :
-
-1. **Claude Code**, **Codex**, **Grok** ou **OpenCode**, s'il est installé sur ce PC et connecté. Il répond avec ton compte : Murmure ne voit ni mot de passe ni jeton. Connecte-toi une fois avec `claude auth login`, `codex login`, `grok login` ou `opencode auth login`.
-2. **Ta clé API** Mistral, Groq ou OpenAI, la même que pour la dictée. Le fournisseur facture chaque question.
-3. **Ton serveur**, avec Gemma, qui ne cherche pas sur le web. Il lui faut une version de `murmure-voice` qui a la route `/v1/chat/completions`.
-
-La dictée n'a besoin d'aucun de ces assistants : une clé API ou ton serveur suffit.
-
-Tu peux aussi maintenir le raccourci pendant que tu parles. Si l'un d'eux est déjà pris par un autre programme, Murmure en choisit un autre : passe la souris sur la barre, puis sur un bouton, pour voir les tiens.
-
-Pour dicter sans clavier, clique sur « Dicter », ou choisis un bouton de souris dans **Réglages → Raccourcis**. Un clic lance la dictée, et le texte s'écrit quand tu te tais pendant 1,5 seconde. Si Murmure te coupe pendant que tu réfléchis, augmente `end_after_silence_ms`. Tu peux aussi garder le bouton de souris enfoncé pendant que tu parles.
-
-La voix est transcrite puis nettoyée par un fournisseur dont tu as la clé API (Mistral, Groq ou OpenAI), ou par ton propre serveur avec Parakeet et Gemma.
-
-## Démarrer
+## Start
 
 ```powershell
 make dev
 ```
 
-Puis choisis qui transcrit ta voix : passe la souris sur la barre, clique sur l'icône de réglages, puis sur « Transcription ». L'icône est aussi en haut de la conversation.
+or, without `make`: `cargo run`. The first build takes a few minutes.
 
-### Avec une clé API
+The first time, a welcome page asks who writes your voice and which microphone to use,
+shows the shortcuts, and offers a try in Notepad.
 
-Clique sur Mistral, Groq ou OpenAI et colle ta clé. Murmure la vérifie, puis Windows la garde chiffrée dans ton gestionnaire d'identifiants ; elle n'est pas écrite dans un fichier. Pour l'effacer, rouvre ce champ et valide-le vide.
+### With an API key
 
-Tu peux aussi copier [.env.example](.env.example) en `.env`, y coller ta clé et relancer Murmure depuis ce dossier. Ce fichier est exclu de git, mais la clé y est en clair ; il passe avant celle gardée par Windows.
+In **Settings → Voice**, click Mistral, Groq or OpenAI and paste your key. Notchvox checks
+it, then Windows keeps it encrypted in the Credential Manager; it is not written to a
+file. To erase it, open the field again and confirm it empty.
 
-Seule une clé donnée à Murmure est utilisée : il ignore les variables d'environnement du PC, posées pour d'autres programmes. Avec plusieurs clés et aucun choix, l'ordre est Mistral, Groq, OpenAI.
+You may also copy [.env.example](.env.example) to `.env`, paste your key there and start
+Notchvox from that folder. Git ignores that file, but the key is in clear text in it; it
+wins over the one Windows keeps. Environment variables of the PC are ignored on purpose:
+they were set for other programs.
 
-### Avec ton serveur
+### With your own server
 
-Sans clé, Murmure utilise [murmure-voice](https://github.com/dev-toolings-private/murmure-voice), qui tourne sur la machine du GPU. Transfère son port, **8765** :
+Without a key, Notchvox uses a voice server of your own (Parakeet for speech, Gemma for
+cleanup) on a machine with a GPU. That server is not published yet; the routes the app
+uses are listed in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Notchvox expects it on
+`http://127.0.0.1:8765` (`server_url` in `config.toml`). When it is up, it also takes
+over if the provider fails or refuses the key.
 
-```powershell
-ssh -N -L 8765:127.0.0.1:8765 dev
-```
+## Using it
 
-S'il est allumé, il prend aussi le relais quand le fournisseur ne répond pas ou refuse la clé.
+**The shortcuts.** Tap a shortcut to start and tap it again to finish, or hold it while
+you speak. If another program already owns one, Notchvox picks another: hover the bar,
+then a button, to see yours.
 
-## Le panneau de conversation
+| | |
+|---|---|
+| Dictate | Ctrl + Shift + Space |
+| Ask a question | Ctrl + Alt + M |
+| Cancel | Esc, while recording |
+| Paste the last dictation again | Alt + Shift + Z |
+| A mouse button that dictates | **Settings → Keyboard and mouse** |
 
-Clique sur la bulle de l'île, ou sur l'icône de Murmure près de l'horloge. Un clic droit sur l'icône propose aussi le diagnostic et de quitter Murmure. Le panneau reste au-dessus des autres fenêtres : l'épingle, en haut, l'en empêche. Échap le ferme, la conversation est gardée. Il a trois pages :
+A short sound tells you when the microphone really listens: speak from then on. The last
+dictation is kept in memory only, until Notchvox closes.
 
-- **Conversations** : tes questions et leurs réponses, celles de la barre comprises. Écris ta question (Maj + Entrée va à la ligne) ou clique sur le micro : elle part quand tu te tais. Le nom du modèle, près du micro, ouvre le curseur d'effort et l'éclair de vitesse ; là, clique sur le nom pour changer de modèle, ou d'assistant avec les logos du bas. Une petite clé marque les modèles facturés à la question. Avec une clé OpenAI, la liste est celle que ta clé ouvre. Demande « un schéma » et il est dessiné dans la réponse : passe la souris dessus pour l'ouvrir en grand, dans Murmure. « Coller dans… » écrit la réponse dans l'app où tu étais, ou chez l'agent choisi dans « Écrire dans », sans l'envoyer.
-- **Réglages** : la place de la barre, le micro et son test, la transcription et les clés, la vie privée, les raccourcis, la langue de l'app (français ou anglais, celle de Windows au départ), les fichiers.
-- **Diagnostic** : où est passé le temps de la dernière dictée, ce qui a été entendu et écrit, et le journal. « Copier le diagnostic » n'emporte jamais ce que tu as dit. Tout est oublié à la fermeture de Murmure.
+**The bar.** **Settings → General** offers an island welded to the top or the bottom of
+the screen, a dark pill above the taskbar, a floating glass capsule, or nothing at all
+until you dictate. The island hides while an app is full screen.
 
-Le bouton en haut à gauche, ou **Ctrl + B**, ouvre et ferme l'historique. « Chercher » y retrouve un mot dans toutes tes conversations. Tire un bord du panneau, ou double-clique en haut, pour l'agrandir : l'historique vient alors à côté.
+**Sending.** In **Settings → Keyboard and mouse**, choose what sends a dictated message:
+a click on « Send » in the bar, the word « send » said after a short pause, or at once.
 
-L'éclair « Rapide » n'apparaît que pour les modèles qui l'ont. Il coûte plus : Claude le facture en plus de l'abonnement, sur des crédits à activer dans ton compte ; Codex use ton quota plus vite. Le panneau et la barre reviennent là où tu les as laissés.
+**Who answers.** « Automatic » takes the first one there, in this order:
 
-`make debug` lance Murmure avec la page Diagnostic ouverte et garde le dernier enregistrement, pour l'écouter.
+1. **Claude Code**, **Codex**, **Grok** or **OpenCode**, if it is installed and signed
+   in (`claude auth login`, `codex login`, `grok login`, `opencode auth login`).
+2. **Your API key** from Mistral, Groq or OpenAI. The provider bills each question.
+3. **Your server**, which does not search the web.
 
-## Réglages
+Dictation needs none of these assistants: a key or your server is enough.
 
-Dans `%APPDATA%\murmure\` :
+**The conversation panel.** Click the bubble of the bar, or Notchvox's icon by the clock.
+It keeps your questions and their answers, finds a word in all of them, draws a diagram
+when you ask for one, and pastes an answer into the app you were in. Its settings come
+in five pages (General, Voice, Assistant, Keyboard and mouse, Privacy), and a Diagnostic
+page shows where the time of the last dictation went.
 
-- `config.toml` : copie de [config.example.toml](config.example.toml), où tout est facultatif. Relance Murmure après un changement.
-- `dictionary.txt` : un mot par ligne, ou `entendu -> écrit`. Relu toutes les 20 secondes. S'il existe, il remplace le dictionnaire du serveur.
+**Start with Windows.** **Settings → General → Start with Windows**. It is the program
+running when you click that will start: turn it on from the build you keep.
 
-### Le micro
+**Files.** In `%APPDATA%\notchvox\`: `config.toml`, a copy of
+[config.example.toml](config.example.toml) where everything is optional, and
+`dictionary.txt`, one word per line or `heard -> written`.
 
-Passe la souris sur la barre et clique sur l'icône de réglages, puis sur « Micro ». Les barres bleues marquent ton choix. Sur « Automatique », Murmure prend un micro USB dès qu'il est branché, sans relancer l'app, et revient à celui de Windows quand il ne l'est plus.
+### Bluetooth headsets
 
-Avec le micro d'un casque Bluetooth, Windows passe ses écouteurs en qualité téléphone tant que le micro est ouvert. Murmure le ferme donc dès la fin de chaque phrase. L'ouvrir prend une à trois secondes : attends que « Le micro démarre… » disparaisse avant de parler. Un micro USB n'a aucun de ces deux défauts.
+With a Bluetooth headset's microphone, Windows plays everything in the headset at phone
+quality while the microphone is open, and opening it takes one to three seconds. So
+Notchvox closes it at the end of each sentence, and plays its sound only once the
+microphone listens. **Settings → Voice → Keep the microphone open after a sentence** trades that wait for
+muffled sound. A USB microphone has neither problem, and Notchvox prefers one as soon as
+it is plugged in.
 
-Pour enchaîner les phrases sans attendre, **Réglages → Micro → Garder le micro ouvert** le laisse ouvert 15 secondes, une minute, ou toujours. Les barres de Murmure restent bleues tant qu'il l'est, et le son de tes écouteurs reste étouffé pendant ce temps.
+## What leaves the machine
 
-Si Windows change la sortie audio au moment où le micro s'ouvre ou se ferme, Murmure remet celle d'avant. Il ne peut rien quand les écouteurs se déconnectent du PC.
-
-## Ce qui sort de la machine
-
-| Quoi | Avec une clé API | Avec ton serveur |
+| What | With an API key | With your server |
 |---|---|---|
-| Voix et texte dicté | le fournisseur choisi | ta machine |
-| Nom de l'app active | le fournisseur | ta machine |
-| Titre de la fenêtre et texte autour du curseur | jamais envoyés | ta machine |
-| Questions (le texte, et le début de la conversation si tu changes d'assistant) | celui qui répond : il peut chercher sur le web, mais ne voit ni tes fichiers ni tes commandes | pareil, ou ta machine si c'est ton serveur qui répond |
+| Voice and dictated text | the provider you chose | your machine |
+| Name of the focused app | the provider | your machine |
+| Window title and text around the caret | never sent | your machine |
+| Questions | whoever answers: it may search the web, but sees neither your files nor your commands | the same, or your machine when your server answers |
 
-Les conversations sont gardées sur ce PC, dans `%APPDATA%\murmure\conversations.db` (SQLite, non chiffré). **Réglages → Vie privée** permet de ne plus garder les nouvelles ou de tout effacer ; la corbeille de la liste en efface une. Les dictées ne sont jamais gardées.
+Conversations are kept on this PC, in `%APPDATA%\notchvox\conversations.db` (SQLite, not
+encrypted). **Settings → Privacy** stops keeping new ones or erases them all. Dictations
+are never kept. The assistant keeps its own copy, which Notchvox does not erase.
 
-L'assistant garde aussi sa propre copie, que Murmure n'efface pas : Claude Code, Codex, Grok et OpenCode dans leur dossier sur ce PC, et chaque fournisseur selon ses règles.
+A recording where nobody speaks is sent nowhere. Without a key nor a server, the voice of
+a question goes through Windows' online speech recognition.
 
-Un enregistrement où personne ne parle n'est envoyé nulle part. Sans clé ni serveur, la voix des questions passe par la reconnaissance en ligne de Windows.
+More in [SECURITY.md](SECURITY.md).
 
-Le menu de la barre dit qui transcrit et qui répond. Pendant la transcription, la barre affiche le nom du fournisseur ; avec ton serveur, elle n'en affiche aucun.
-
-## Tester
+## Develop
 
 ```powershell
 cargo test
 ```
 
-Le fonctionnement est décrit dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+`make debug` starts Notchvox with the Diagnostic page open and keeps the last recording,
+to hear what the microphone really sends. While Notchvox runs, Windows locks its
+executable: `make preview` and `make test-preview` build beside it, and
+`make clean-preview` removes that second build.
+
+How it works is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## License and names
+
+Notchvox is under the [MIT license](LICENSE). Third-party code and its licenses are in
+[NOTICE.md](NOTICE.md).
+
+Notchvox is an independent project. It is not affiliated with, nor endorsed by, Anthropic,
+OpenAI, xAI, Mistral AI, Groq, Microsoft, or the authors of OpenCode and Orca. Claude,
+Claude Code, Codex, ChatGPT, Grok, OpenCode and Orca are names or trademarks of their
+owners. Notchvox starts their tools as you installed them, with your own account: their
+terms of use apply to you.

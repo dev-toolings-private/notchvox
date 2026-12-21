@@ -1,13 +1,12 @@
 # The blur vanished while the window was maximized
 
-Worked on 2026-12-18. The user tried the second fix on screen and accepted it
-(« on va dire que c'est ok »). It was not filmed.
+Worked out on 2026-12-18. The second fix was checked on screen, not filmed.
 
-## What the user wants
+## What is wanted
 
 Windows' own maximize and restore animation stays. Never set
-`DWMWA_TRANSITIONS_FORCEDISABLED`: the first fix did, and the user rejected it because
-the animation was gone.
+`DWMWA_TRANSITIONS_FORCEDISABLED`: the first fix did, and it was dropped because the animation
+was gone.
 
 ## Symptom
 

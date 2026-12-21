@@ -21,13 +21,15 @@ pub struct Places {
     pub unpinned: bool,
     /// The side of the window was closed.
     pub side_closed: bool,
+    /// The first launch was shown.
+    pub welcomed: bool,
 }
 
 static WRITING: Mutex<()> = Mutex::new(());
 
 /// A demo shows things where they start.
 fn in_demo() -> bool {
-    std::env::var_os("MURMURE_DEMO").is_some()
+    std::env::var_os("NOTCHVOX_DEMO").is_some()
 }
 
 fn file() -> PathBuf {
