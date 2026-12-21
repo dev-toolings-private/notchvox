@@ -67,6 +67,9 @@ no_text = "réponse sans texte"
 ignored = "config.toml est ignoré : {error}"
 
 [diagnostic]
+crash = "Dernier plantage"
+crash_says = "Le {when}, à {place}. Le détail reste sur ce PC, dans crash.log."
+crashes = "Plantages"
 effort = ", effort {effort}"
 in_app = " dans {app}"
 question = "Question de {sound} à {at}{place}, transcrite par {by}."

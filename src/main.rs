@@ -8,6 +8,7 @@ mod audio;
 mod cloud;
 mod config;
 mod context;
+mod crash;
 mod cue;
 mod glass;
 mod history;
@@ -65,6 +66,7 @@ fn main() {
         place::print_console_titles(&args[2..]);
         return;
     }
+    crash::watch();
     // Two islands would both hear the dictation key and paste twice.
     let lock = std::fs::File::create(std::env::temp_dir().join("notchvox.lock"));
     if lock.as_ref().is_ok_and(|file| file.try_lock().is_err()) {

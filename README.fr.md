@@ -65,6 +65,16 @@ La voix est transcrite puis nettoyée par un fournisseur dont tu as la clé API 
 make dev
 ```
 
+Pour le garder, installe-le pour ton compte, sans droits d'administrateur :
+
+```powershell
+make install
+```
+
+Cette commande construit la version release, la met dans `%LOCALAPPDATA%\Programs\Notchvox` avec un raccourci dans le menu Démarrer, puis la lance. `make uninstall` l'enlève et garde tes réglages.
+
+Si Notchvox s'arrête tout seul, `%APPDATA%\notchvox\crash.log` dit quand, où dans le code et pourquoi ; la page Diagnostic montre le dernier plantage. Ce fichier reste sur ton PC.
+
 Au premier lancement, une page d'accueil fait choisir qui transcrit ta voix, le micro, montre les raccourcis et propose un essai dans le Bloc-notes. `NOTCHVOX_DEMO=welcome` la rouvre. Sinon, choisis qui transcrit ta voix : passe la souris sur la barre, clique sur l'icône de réglages, puis sur « Transcription ». L'icône est aussi en haut de la conversation.
 
 ### Avec une clé API

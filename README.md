@@ -50,6 +50,15 @@ make dev
 
 or, without `make`: `cargo run`. The first build takes a few minutes.
 
+To keep it, install it for your user, without administrator rights:
+
+```powershell
+make install
+```
+
+This builds the release, puts it in `%LOCALAPPDATA%\Programs\Notchvox` with a shortcut in
+the Start menu, and starts it. `make uninstall` removes it and keeps your settings.
+
 The first time, a welcome page asks who writes your voice and which microphone to use,
 shows the shortcuts, and offers a try in Notepad.
 
@@ -150,6 +159,9 @@ More in [SECURITY.md](SECURITY.md).
 ```powershell
 cargo test
 ```
+
+If Notchvox ever stops by itself, `%APPDATA%\notchvox\crash.log` says when, where in
+the code and why; the Diagnostic page shows the last one. That file stays on your PC.
 
 `make debug` starts Notchvox with the Diagnostic page open and keeps the last recording,
 to hear what the microphone really sends. While Notchvox runs, Windows locks its

@@ -28,6 +28,10 @@ Only the latest version is fixed.
   command. A drawing they return is refused if it refers to anything outside itself.
 - **Conversations** are kept in `%APPDATA%\notchvox\conversations.db`, not encrypted.
   Dictations are never kept.
+- **Crashes** leave a trace in `%APPDATA%\notchvox\crash.log`, on this PC only: the
+  date, the place in the code, the panic's message and the call stack. The message may
+  quote what the program was handling, so « Copy the diagnostic » only takes the date and
+  the place.
 - **No telemetry**, no update check: Notchvox calls nothing but the provider or server
   you set. Without either, the voice of a question goes through Windows' own online
   speech recognition.

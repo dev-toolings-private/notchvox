@@ -5,7 +5,7 @@ SHELL := cmd.exe
 APP := notchvox.exe
 
 .DEFAULT_GOAL := dev
-.PHONY: dev debug stop preview test-preview clean-preview clean
+.PHONY: dev debug stop install uninstall preview test-preview clean-preview clean
 
 # Stops the running island (Windows locks its .exe during a build), then
 # builds and runs it in this terminal, with its logs.
@@ -18,6 +18,17 @@ debug: stop
 
 stop:
 	@taskkill /F /IM $(APP) >nul 2>&1 && echo Notchvox stopped || echo Notchvox is not running
+
+# Builds the release and installs it for this user: the program in
+# %LOCALAPPDATA%\Programs\Notchvox, a shortcut in the Start menu, then starts it. No
+# administrator rights. Your settings are not touched.
+install: stop
+	cargo build --release
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1
+
+# Removes what `make install` put there. Settings and conversations are kept.
+uninstall: stop
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts\install.ps1 -Uninstall
 
 # Builds and tests beside the running island, which Windows keeps locked, in
 # target\preview. That folder holds a whole second build (about 6 GB): remove it

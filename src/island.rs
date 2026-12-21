@@ -745,6 +745,8 @@ impl Island {
                 }
             }
             "silence" => self.notice = Some(Notice::text("Je n'ai rien entendu.")),
+            // To check that a crash leaves its trace in `crash.log`.
+            "crash" => panic!("asked for with NOTCHVOX_DEMO=crash"),
             _ => {}
         }
     }

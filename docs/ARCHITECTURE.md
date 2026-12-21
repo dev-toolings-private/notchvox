@@ -58,6 +58,7 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 | `history.rs` | the conversations, in SQLite, and what is being asked right now |
 | `places.rs` | where the bar and the window were left |
 | `cue.rs` | the sound that says the microphone listens, made in memory |
+| `crash.rs` | a panic on any thread is written to `crash.log` before the program stops |
 | `startup.rs` | starting with Windows, in the `Run` key that Task Manager also shows |
 | `voice.rs` | one recording: microphone → provider or server → paste or question |
 | `cloud.rs`, `keys.rs` | the cloud providers; their API keys |
@@ -82,6 +83,7 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - The settings come in five `Part`s, one page each. In them the side lists the parts instead of the conversations (`Control::in_settings`); below `WIDE` they are tabs above the page (`Control::tabs`).
 - `place.rs` tells an app, a terminal with an agent, and a bare shell. In Windows Terminal with several tabs, the window's title is the one of the tab in sight, and each tab's console has its tab's title: `look` asks the consoles' titles to find the tab in sight. Reading a console means leaving one's own and joining it, so Notchvox asks itself, in a process of its own (`notchvox.exe --console-titles <pids>`). Two tabs of the same title, or titles it cannot read, count as a shell. `real_windows_terminal` (ignored) checks it against a real Windows Terminal.
 - While the user speaks, the bar says where the dictation goes (`Island::tell_where`, found on another thread). The paste looks again: the user may have moved.
+- `scripts/install.ps1` (`make install`, `make uninstall`) installs for the current user: the program in `%LOCALAPPDATA%\Programs\Notchvox`, a shortcut in the Start menu, and the entry that starts it with Windows follows if it was on. Its parameters move every place it writes, to test it without touching the real ones.
 - The app was called Murmure until 0.1.0. What it kept then is taken over at the first launch, once: the folder `%APPDATA%\murmure` is renamed (`config::adopt_old_name`), a key kept as `murmure/<provider>` moves when it is first read (`keys::saved`), and the `Murmure` entry that started it with Windows is replaced (`startup::adopt`).
 - The welcome page (`Page::Welcome`) opens once, at the first launch (`welcomed` in `places.json`). It reuses the rows of the settings (`Control::voice_rows`, `shortcut_rows`).
 - `bar` in `config.toml` is `top`, `bottom`, `pill`, `floating` or `hidden`. The pill is the floating capsule, solid instead of glass, always at `Hwnd::bottom_centre`, not draggable, with white bars. An island is welded to its edge after CodeNotch: black, its corners flared into the edge (`welded_outline`), with a window region so that clicks pass around it. `win::fills_its_screen` hides it under a full-screen app on the same screen.

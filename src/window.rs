@@ -24,7 +24,7 @@ use crate::island::{Action, Aside, Choice, Island, Settings, color};
 use crate::journal::{self, Dictation, seconds};
 use crate::t;
 use crate::win::{self, Hwnd};
-use crate::{history, places, startup, viewer};
+use crate::{crash, history, places, startup, viewer};
 
 // Next to this file, not in a folder of its own.
 #[path = "chat.rs"]
@@ -471,6 +471,10 @@ impl Control {
         let mut report = format!("Notchvox {}\n", env!("CARGO_PKG_VERSION"));
         for (name, value) in self.state(cx) {
             report += &format!("{name} : {value}\n");
+        }
+        // When and where, not what it said: that may quote what was being handled.
+        if let Some((when, place)) = crash::last() {
+            report += &format!("{} : {when}, {place}\n", t!("diagnostic.crash"));
         }
         for (at, text) in journal::lines() {
             report += &format!("{at}  {text}\n");
@@ -1637,6 +1641,20 @@ impl Control {
         if log.is_empty() {
             log.push(Self::line().child(Self::quiet(t!("diagnostic.log_empty"))).into_any_element());
         }
+        let crashed = crash::last().map(|(when, place)| {
+            let line = Self::line()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().font_weight(FontWeight::MEDIUM).child(t!("diagnostic.crash")))
+                        .child(Self::quiet(t!("diagnostic.crash_says", when = when, place = place))),
+                )
+                .child(Self::button("open-crash", t!("window.open"), false, |_, _, cx| {
+                    cx.open_with_system(&crash::file());
+                }));
+            Self::group(t!("diagnostic.crashes"), vec![line.into_any_element()])
+        });
         let buttons = div()
             .flex()
             .items_center()
@@ -1671,6 +1689,7 @@ impl Control {
             .child(Self::group(t!("diagnostic.now"), state))
             .child(Self::group(t!("diagnostic.recording"), sound))
             .child(Self::group(t!("diagnostic.log"), log).child(buttons))
+            .children(crashed)
     }
 }
 
