@@ -13,6 +13,7 @@ $files = @(
     (Join-Path $root 'target\THIRD-PARTY-LICENSES.txt'),
     (Join-Path $root 'LICENSE'),
     (Join-Path $root 'NOTICE.md'),
+    (Join-Path $root 'CHANGELOG.md'),
     (Join-Path $root 'README.md'),
     (Join-Path $root 'README.fr.md')
 )

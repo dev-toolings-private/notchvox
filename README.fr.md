@@ -149,7 +149,7 @@ Le menu de la barre dit qui transcrit et qui répond. Pendant la transcription, 
 cargo test
 ```
 
-Le fonctionnement est décrit dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Le fonctionnement est décrit dans [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Les changements de chaque version sont dans [CHANGELOG.md](CHANGELOG.md), en anglais.
 
 ## Licence et marques
 
