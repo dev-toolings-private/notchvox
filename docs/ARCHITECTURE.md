@@ -24,7 +24,7 @@ A question (Ctrl + Alt + M, the microphone button, or the dictation shortcut whi
 
 Mistral's newer Transcribe 3 is not used on purpose: it is a preview, and their terms allow training on what preview models receive (read on 2026-12-18).
 
-With our server, the app uses `GET /health`, `PUT /v1/dictionary` and the WebSocket `/v1/transcribe/ws`. The server listens on its own loopback, port 8765, reached through an SSH tunnel.
+With our server, the app uses `GET /health`, `PUT /v1/dictionary` and the WebSocket `/v1/transcribe/ws`. Its `start` message names the language spoken (`language` in `config.toml`): the server picks its cleanup prompt by it, French or the one for every other language. The server listens on its own loopback, port 8765, reached through an SSH tunnel.
 
 ## App context
 

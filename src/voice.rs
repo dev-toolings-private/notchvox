@@ -231,7 +231,7 @@ fn session(
         thread::spawn(place::prepare);
     }
     // With our server, say at once that it is away, before the user speaks.
-    let mut link = if by.cloud.is_none() { Some(Link::open(&config.server_url, mode)?) } else { None };
+    let mut link = if by.cloud.is_none() { Some(Link::open(&config.server_url, mode, &config.language)?) } else { None };
     let mut pcm: Vec<i16> = Vec::new();
     let mut resampler: Option<Resampler> = None;
     let mut silence = Silence::default();
@@ -300,7 +300,7 @@ fn session(
     let entries = dictionary.lock().unwrap().clone();
     // The whole recording again: the connection dropped on the way, or never was.
     let whole = || {
-        let mut link = Link::open(&config.server_url, mode)?;
+        let mut link = Link::open(&config.server_url, mode, &config.language)?;
         link.send(&pcm)?;
         link.finish(mode, context.as_ref())
     };
@@ -475,7 +475,9 @@ fn save_for_debug(pcm: &[i16]) {
 struct Link(WebSocket<TcpStream>);
 
 impl Link {
-    fn open(url: &str, mode: Mode) -> anyhow::Result<Self> {
+    /// `language` is the one spoken, as in the settings: the server picks its cleanup
+    /// prompt by it. Empty, the server decides.
+    fn open(url: &str, mode: Mode, language: &str) -> anyhow::Result<Self> {
         let host =
             url.trim().strip_prefix("http://").ok_or_else(|| anyhow!(t!("server.needs_http")))?.trim_end_matches('/');
         let connect = || -> anyhow::Result<WebSocket<TcpStream>> {
@@ -490,7 +492,11 @@ impl Link {
         let socket = connect().map_err(|err| anyhow!(t!("server.unreachable", host = host, error = err)))?;
         socket.get_ref().set_read_timeout(Some(ANSWER))?;
         let mut link = Self(socket);
-        link.say(&json!({ "type": "start", "sample_rate": RATE, "cleanup": mode == Mode::Dictation }))?;
+        let mut start = json!({ "type": "start", "sample_rate": RATE, "cleanup": mode == Mode::Dictation });
+        if !language.trim().is_empty() {
+            start["language"] = json!(language.trim());
+        }
+        link.say(&start)?;
         Ok(link)
     }
 
@@ -597,7 +603,8 @@ mod tests {
     use super::*;
 
     /// A server for `connections` recordings. The first one drops after the
-    /// first sound when `drop_first`. Returns what each `end` contained.
+    /// first sound when `drop_first`. Returns what each `end` contained, with the
+    /// `start` of its recording beside it.
     fn server(connections: usize, drop_first: bool) -> (String, thread::JoinHandle<Vec<(usize, Value)>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -607,6 +614,7 @@ mod tests {
                 let (stream, _) = listener.accept().unwrap();
                 let mut socket = tungstenite::accept(stream).unwrap();
                 let mut samples = 0;
+                let mut started = Value::Null;
                 while let Ok(message) = socket.read() {
                     match message {
                         Message::Binary(data) => {
@@ -617,8 +625,11 @@ mod tests {
                             socket.send(Message::text(r#"{"type":"partial","text":"bonjour"}"#)).unwrap();
                         }
                         Message::Text(text) => {
-                            let value: Value = serde_json::from_str(text.as_str()).unwrap();
-                            if value["type"] == "end" {
+                            let mut value: Value = serde_json::from_str(text.as_str()).unwrap();
+                            if value["type"] == "start" {
+                                started = value;
+                            } else if value["type"] == "end" {
+                                value["start"] = started.clone();
                                 ends.push((samples, value));
                                 socket.send(Message::text(r#"{"type":"raw","text":"brut"}"#)).unwrap();
                                 socket.send(Message::text(r#"{"type":"done","text":"Bonjour."}"#)).unwrap();
@@ -672,6 +683,8 @@ mod tests {
         // Questions are not cleaned up, and carry no context.
         assert_eq!(ends[0].1["cleanup"], false);
         assert!(ends[0].1.get("context").is_none());
+        // The server is told the language spoken, to pick its cleanup prompt.
+        assert_eq!(ends[0].1["start"]["language"], "fr");
     }
 
     #[test]
