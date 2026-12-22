@@ -12,9 +12,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# The app is Windows only. The toolchain comes from rust-toolchain.toml. Each job has its
+# own cache: the tests and the release are not compiled the same way.
 jobs:
   test:
-    # The app is Windows only. The toolchain comes from rust-toolchain.toml.
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -22,5 +23,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --locked
+
+  # Only once the tests pass.
+  build:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - name: Build the release
         run: cargo build --release --locked
