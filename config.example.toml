@@ -55,6 +55,14 @@ efforts = {}
 speeds = {}
 # Whether they may search the web.
 web = true
+# « Prepare »: the model of Claude Code that looks through your project, read-only.
+# claude-haiku-5-5 costs less, and is less precise.
+brief_model = "claude-sonnet-5-5"
+# The model that will receive what is prepared: opus, fable or sonnet for Claude Code, sol,
+# astra, terra or luna for Codex. The last one you chose comes first, then the other family's.
+brief_for = ["opus", "sol"]
+# Its language: "en", or "task" for the one you spoke (the titles stay in English).
+brief_language = "en"
 # Keep the conversations on this PC, in conversations.db next to this file. false: the
 # new ones are gone when Notchvox quits.
 keep_conversations = true

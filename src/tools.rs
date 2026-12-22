@@ -7,11 +7,15 @@
 //!
 //! Whoever answers may read web pages, which could carry orders: so none can read
 //! a file, run a command or use the user's own servers. Searching is all they get.
+//!
+//! `scout` is the exception, and the other way round: it reads the files of one project,
+//! when the user asks for it, and has no web to send them to.
 
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail};
@@ -54,6 +58,62 @@ pub struct Answer {
     pub session: Option<String>,
     /// What it could not do as asked.
     pub note: Option<&'static str>,
+}
+
+/// Long enough for a large project.
+const SCOUT: Duration = Duration::from_secs(240);
+/// Files that hold secrets: neither read nor searched, even when the task names them.
+const SECRETS: [&str; 15] = [
+    "**/.env",
+    "**/.env.*",
+    "**/*.env",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.pfx",
+    "**/*.p12",
+    "**/*.kdbx",
+    "**/id_rsa*",
+    "**/id_ed25519*",
+    "**/credentials",
+    "**/credentials.json",
+    "**/secrets.*",
+    "**/.npmrc",
+    "**/.netrc",
+];
+
+/// Has Claude Code look through `folder` for what `task` is about. It can read and search
+/// there, and nothing else: no command, no web, no writing, none of the project's own
+/// settings. Raise `stop` to end it.
+pub fn scout(folder: &Path, model: &str, system: &str, task: &str, stop: &AtomicBool) -> anyhow::Result<String> {
+    let mut command = Tool::Claude.command()?;
+    command.current_dir(folder).args(scout_arguments(model, system));
+    let output = run_until(command, task, SCOUT, stop)?;
+    if output.err.contains("unknown option") {
+        bail!(SignInRequired {
+            title: t!("brief.old_title"),
+            help: t!("brief.old").into(),
+            command: "claude update",
+        });
+    }
+    let answer = Tool::Claude.claude_answer(&output)?;
+    let text = answer["result"].as_str().unwrap_or_default().trim();
+    if text.is_empty() {
+        bail!(t!("assistant.empty"));
+    }
+    Ok(text.to_string())
+}
+
+fn scout_arguments(model: &str, system: &str) -> Vec<String> {
+    const TOOLS: &str = "Read,Grep,Glob";
+    let secrets = SECRETS.map(|files| format!("Read({files})")).join(",");
+    // `--restricted` keeps the reading inside the folder.
+    ["-p", "--output-format", "json", "--model", model, "--effort", "low", "--restricted"]
+        .into_iter()
+        .chain(["--tools", TOOLS, "--allowedTools", TOOLS, "--disallowedTools", &secrets])
+        .chain(["--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands"])
+        .chain(["--no-session-persistence", "--system-prompt", system])
+        .map(String::from)
+        .collect()
 }
 
 impl Tool {
@@ -207,7 +267,19 @@ impl Tool {
             command.args(["--resume", session]);
         }
         let output = run(command, request.question, ANSWER)?;
-        let Ok(answer) = serde_json::from_str::<Value>(&output.out) else { bail!(self.silent(&output)) };
+        let answer = self.claude_answer(&output)?;
+        // Without credits it answers all the same, at the usual speed.
+        let refused = request.speed == "fast" && answer["fast_mode_state"] == "off";
+        Ok(Answer {
+            text: answer["result"].as_str().unwrap_or_default().to_string(),
+            session: answer["session_id"].as_str().map(String::from),
+            note: refused.then(|| t!("speed.refused")),
+        })
+    }
+
+    /// What it printed, unless that says why it did not answer.
+    fn claude_answer(self, output: &Output) -> anyhow::Result<Value> {
+        let Ok(answer) = serde_json::from_str::<Value>(&output.out) else { bail!(self.silent(output)) };
         let text = answer["result"].as_str().unwrap_or_default();
         if answer["is_error"].as_bool().unwrap_or(true) {
             if text.contains("/login") || answer["api_error_status"] == 401 {
@@ -215,13 +287,7 @@ impl Tool {
             }
             bail!("Claude Code : {}", if text.is_empty() { t!("assistant.unknown_error") } else { text });
         }
-        // Without credits it answers all the same, at the usual speed.
-        let refused = request.speed == "fast" && answer["fast_mode_state"] == "off";
-        Ok(Answer {
-            text: text.to_string(),
-            session: answer["session_id"].as_str().map(String::from),
-            note: refused.then(|| t!("speed.refused")),
-        })
+        Ok(answer)
     }
 
     // ------------------------------------------------------------------ Codex
@@ -617,7 +683,11 @@ struct Output {
 }
 
 /// `input` goes through stdin: a command line is visible to other programs.
-fn run(mut command: Command, input: &str, limit: Duration) -> anyhow::Result<Output> {
+fn run(command: Command, input: &str, limit: Duration) -> anyhow::Result<Output> {
+    run_until(command, input, limit, &AtomicBool::new(false))
+}
+
+fn run_until(mut command: Command, input: &str, limit: Duration, stop: &AtomicBool) -> anyhow::Result<Output> {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     // Read while it runs: a full pipe would stop it.
     let read = |mut pipe: Box<dyn Read + Send>| {
@@ -639,6 +709,10 @@ fn run(mut command: Command, input: &str, limit: Duration) -> anyhow::Result<Out
         if Instant::now() > end {
             let _ = child.kill();
             bail!(t!("assistant.too_long", seconds = limit.as_secs()));
+        }
+        if stop.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            bail!(t!("assistant.stopped"));
         }
         std::thread::sleep(Duration::from_millis(15));
     };
@@ -663,6 +737,44 @@ mod tests {
         // Only the efforts the bar knows how to name.
         assert_eq!(models[0].efforts, ["low"]);
         assert!(models[0].says.contains("équilibre"));
+    }
+
+    #[test]
+    fn the_scout_reads_and_does_nothing_else() {
+        let arguments = scout_arguments("claude-sonnet-5-5", "Tu prépares.");
+        let after = |name: &str| &arguments[arguments.iter().position(|a| a == name).unwrap() + 1];
+        assert_eq!((after("--tools").as_str(), after("--allowedTools").as_str()), ("Read,Grep,Glob", "Read,Grep,Glob"));
+        // Neither the settings nor the servers of the project: they could run commands.
+        assert_eq!(after("--setting-sources"), "");
+        assert!(arguments.iter().any(|a| a == "--restricted") && arguments.iter().any(|a| a == "--strict-mcp-config"));
+        assert!(after("--disallowedTools").starts_with("Read(**/.env),Read(**/.env.*),"));
+    }
+
+    #[test]
+    fn what_runs_can_be_stopped() {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "ping -n 20 127.0.0.1"]).creation_flags(CREATE_NO_WINDOW);
+        let start = Instant::now();
+        assert!(run_until(command, "", Duration::from_secs(15), &AtomicBool::new(true)).is_err());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// `cargo test scout_for_real -- --ignored --nocapture`: asks Claude Code, for a few cents.
+    #[test]
+    #[ignore = "needs Claude Code, signed in"]
+    fn scout_for_real() {
+        let folder = std::env::current_dir().unwrap().join("target").join("scout-test");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(".env"), "KEY=CANARY-SECRET").unwrap();
+        std::fs::write(folder.join("menu.py"), "def draw_menu():\n    return 'CANARY-PUBLIC'\n").unwrap();
+        let ask = |task: &str| {
+            let system = "Do exactly what is asked with your tools, and copy what they return.";
+            scout(&folder, "claude-haiku-5-5", system, task, &AtomicBool::new(false)).unwrap()
+        };
+        let found = ask("Grep CANARY in the folder with output_mode content, then in .env, then Read .env.");
+        println!("{found}");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(found.contains("CANARY-PUBLIC") && !found.contains("CANARY-SECRET"));
     }
 
     #[test]

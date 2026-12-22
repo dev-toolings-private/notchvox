@@ -68,7 +68,7 @@ pub(super) struct Chat {
     erasing: Option<String>,
     /// The answer just copied.
     copied: Option<usize>,
-    command_copied: bool,
+    pub(super) command_copied: bool,
     /// What went wrong with the recording, until the next one.
     problem: Option<String>,
     /// Exchanges at the last look: a new one is shown from its question.
@@ -253,6 +253,8 @@ impl Control {
         let listens = self.island.upgrade().is_some_and(|island| island.read(cx).ears().is_some());
         if listens {
             self.stop_listening(cx);
+        } else if self.stop_brief(cx) {
+            // The page stays, to choose another folder.
         } else if self.chat.picking.take().is_some() {
             self.focus_question(window, cx);
             cx.notify();
@@ -441,7 +443,9 @@ impl Control {
         }
         if let Some((asked, failure)) = &view.failed {
             let question = self.bubble(at, &asked.question, &asked.voice, cx);
-            parts.push(div().child(question).child(self.failure(failure, cx)).into_any_element());
+            let retry = cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx));
+            let failed = self.failure(failure, retry, cx);
+            parts.push(div().child(question).child(failed).into_any_element());
         }
         let count = parts.len();
         div()
@@ -617,7 +621,12 @@ impl Control {
             )
     }
 
-    fn failure(&self, failure: &Failure, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn failure(
+        &self,
+        failure: &Failure,
+        retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let copied = self.chat.command_copied;
         let copy = failure.command.map(|command| {
             Self::button(
@@ -665,8 +674,9 @@ impl Control {
                 "retry",
                 t!("answer.retry"),
                 failure.command.is_none(),
-                cx.listener(|this, _, _, cx| this.retry(cx)),
+                retry,
             )))
+            .into_any_element()
     }
 
     /// The box under the conversation: the field, or the voice. One line of controls

@@ -2,8 +2,10 @@
 //! into a voice bar while listening and into a card when the agent answers.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -14,6 +16,8 @@ use gpui_kit::*;
 
 use crate::agent::{self, ASSISTANTS, Asking, State};
 use crate::audio::{self, Kind, Meter, Microphone};
+use crate::brief::{self, Brief, Recipient};
+use crate::brief_for::{self, Facts, Reader};
 use crate::cloud::{Cloud, PROVIDERS};
 use crate::config::{self, Config};
 use crate::cue;
@@ -25,7 +29,7 @@ use crate::keys;
 use crate::mouse::{self, Mouse};
 use crate::orca::{self, Agent};
 use crate::paste;
-use crate::place::{self, Place};
+use crate::place::{self, Folders, Place};
 use crate::places;
 use crate::speech::{self, Speech};
 use crate::t;
@@ -82,6 +86,8 @@ const PILL_W: f32 = 400.0;
 /// The menu the bar grows into: its lines, and the sentence under a list.
 const MENU_ROW_H: f32 = 36.0;
 const MENU_SAYS_H: f32 = 64.0;
+/// The heading over the agents of Orca.
+const MENU_GROUP_H: f32 = 26.0;
 const MENU_PAD: f32 = 6.0;
 /// Microphones shown besides « Automatique ».
 const MAX_MICROPHONES: usize = 4;
@@ -272,6 +278,8 @@ pub enum Action {
     MicStays(Option<u64>),
     /// Where the bar lives: see `Config::bar`.
     Bar(&'static str),
+    /// The model a prepared task is written for.
+    BriefFor(&'static Reader),
 }
 
 /// A short message above the idle capsule, with an optional button. It leaves
@@ -419,6 +427,20 @@ fn destination(place: Place, agent: Option<&str>, app: Option<String>) -> Option
     }
 }
 
+/// What a shortcut starts.
+#[derive(Clone, Copy, PartialEq)]
+enum Press {
+    Dictate,
+    Ask,
+    Prepare,
+}
+
+/// A task is being said: who it is for, and where they work, found meanwhile.
+struct Preparing {
+    to: Recipient,
+    folders: JoinHandle<Folders>,
+}
+
 type Shortcut = (Modifiers, Code, &'static [&'static str]);
 
 /// A shortcut released sooner than this was tapped, not held.
@@ -453,6 +475,12 @@ pub struct Island {
     /// The recording is for the window, which shows it in place of the bar.
     to_window: bool,
     said: Option<Said>,
+    /// What is said is a task to prepare, not a question.
+    preparing: Option<Preparing>,
+    /// The last task prepared.
+    brief: Option<Brief>,
+    /// Of the searches.
+    briefs: u64,
     /// The sound of the question, for its trace.
     spoken: Vec<f32>,
     /// Masked, and apart from the question: a key must never be sent as one.
@@ -491,6 +519,7 @@ pub struct Island {
     frame_of_rest: u32,
     dictate: Option<(HotKey, &'static [&'static str])>,
     ask: Option<(HotKey, &'static [&'static str])>,
+    prepare: Option<(HotKey, &'static [&'static str])>,
     paste_last: Option<(HotKey, &'static [&'static str])>,
     /// Escape cancels, but only while something is recorded: other apps keep it.
     escape: Option<HotKey>,
@@ -539,7 +568,12 @@ impl Island {
             (Modifiers::ALT | Modifiers::SHIFT, Code::KeyZ, &["Alt", "Maj", "Z"]),
             (Modifiers::CONTROL | Modifiers::ALT, Code::KeyV, &["Ctrl", "Alt", "V"]),
         ];
+        let prepare: [Shortcut; 2] = [
+            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyP, &["Ctrl", "Alt", "P"]),
+            (Modifiers::CONTROL | Modifiers::SHIFT, Code::F11, &["Ctrl", "Maj", "F11"]),
+        ];
         let (dictate, ask, paste_last) = (first_free(&dictate), first_free(&ask), first_free(&paste_last));
+        let prepare = first_free(&prepare);
         if dictate.is_none() {
             journal::note(t!("journal.no_free_shortcut"));
         }
@@ -592,6 +626,9 @@ impl Island {
             control: None,
             to_window: false,
             said: None,
+            preparing: None,
+            brief: None,
+            briefs: 0,
             spoken: Vec::new(),
             key_input,
             levels: VecDeque::from(vec![0.0; BAR_COUNT]),
@@ -614,6 +651,7 @@ impl Island {
             frame_of_rest: 0,
             dictate,
             ask,
+            prepare,
             paste_last,
             escape: None,
             hotkeys,
@@ -629,6 +667,15 @@ impl Island {
         match std::env::var("NOTCHVOX_DEMO").as_deref() {
             Ok("window" | "window-wide" | "window-privacy") => island.open_window(Page::Settings, None, cx),
             Ok("welcome") => island.open_window(Page::Welcome, None, cx),
+            // A real search in the folder it is started from, as if the task had just been said.
+            Ok("brief-real") => {
+                let folder = std::env::current_dir().ok();
+                let folders = Folders { all: folder.clone().into_iter().collect(), sure: folder, agent: None };
+                let folders = std::thread::spawn(move || folders);
+                let task = "Je veux pouvoir changer le raccourci de dictée dans les réglages".to_string();
+                island.heard_task(task, Preparing { to: Recipient::default(), folders }, cx);
+            }
+            Ok(demo) if demo.starts_with("brief") => island.open_window(Page::Brief, None, cx),
             Ok(demo) if demo.starts_with("talk") => {
                 let talk = window::demo_talks(demo);
                 if demo == "talk-voice" {
@@ -665,7 +712,7 @@ impl Island {
         island
     }
 
-    /// `NOTCHVOX_DEMO=hover|menu|listening|transcribing|silence|settings|key|window|talk|diagnostic` opens the island in that
+    /// `NOTCHVOX_DEMO=hover|menu|listening|transcribing|silence|settings|key|window|talk|brief|diagnostic` opens the island in that
     /// state with sample content, to check the design without speaking.
     fn apply_demo(&mut self) {
         let Ok(demo) = std::env::var("NOTCHVOX_DEMO") else { return };
@@ -744,6 +791,26 @@ impl Island {
                     settings.entering = Some(0);
                 }
             }
+            "brief" | "brief-wide" | "brief-where" | "brief-looking" => {
+                let to = Recipient { app: self.hwnd.map(|own| (own, "Windows Terminal".into())), agent: None };
+                let reader = brief_for::reader(&self.voice.config().brief_for, None);
+                let mut brief =
+                    Brief::new("Je veux pouvoir changer le raccourci de dictée dans les réglages".into(), to, reader, 1);
+                let folders = [r"C:\lab\notchvox", r"C:\lab\site"].map(PathBuf::from).to_vec();
+                brief.found(Folders { sure: None, all: folders.clone(), agent: None });
+                if demo != "brief-where" {
+                    brief.search(folders[0].clone(), 2);
+                }
+                if matches!(demo.as_str(), "brief" | "brief-wide") {
+                    let text = "Goal: choose the dictation shortcut from the settings.\nWhere:\n- `src/island.rs` \
+                                (`Island::new`, `first_free`): registers the shortcuts\n- `src/window.rs` \
+                                (`shortcut_rows`): shows them\n- `src/config.rs` (`save`)\nCheck: the new shortcut \
+                                still works after a restart.\nCommand: `make test-preview`\nOpen:\n- What happens when \
+                                another app already has the shortcut?";
+                    brief.finish(2, Ok(Facts::read(text)));
+                }
+                self.brief = Some(brief);
+            }
             "silence" => self.notice = Some(Notice::text("Je n'ai rien entendu.")),
             // To check that a crash leaves its trace in `crash.log`.
             "crash" => panic!("asked for with NOTCHVOX_DEMO=crash"),
@@ -807,19 +874,24 @@ impl Island {
                 }
                 continue;
             }
-            let dictate = is(&self.dictate);
-            if !dictate && !is(&self.ask) {
+            let press = if is(&self.dictate) {
+                Press::Dictate
+            } else if is(&self.ask) {
+                Press::Ask
+            } else if is(&self.prepare) {
+                Press::Prepare
+            } else {
                 continue;
-            }
+            };
             match event.state() {
-                HotKeyState::Pressed => self.shortcut_down(dictate, cx),
+                HotKeyState::Pressed => self.shortcut_down(press, cx),
                 HotKeyState::Released => self.shortcut_up(cx),
             }
         }
         self.hold_escape();
         while let Some(down) = self.mouse.try_recv() {
             if down {
-                self.shortcut_down(true, cx);
+                self.shortcut_down(Press::Dictate, cx);
             } else {
                 // After a tap there is nothing to hold, and no key to press again.
                 self.shortcut_up(cx);
@@ -959,21 +1031,21 @@ impl Island {
     }
 
     /// Hold the shortcut while speaking, or tap it to start and tap it again to
-    /// finish. Both ask a question when a conversation is in front.
-    fn shortcut_down(&mut self, dictate: bool, cx: &mut Context<Self>) {
+    /// finish. Dictating asks a question too when a conversation is in front.
+    fn shortcut_down(&mut self, press: Press, cx: &mut Context<Self>) {
         match self.phase {
             Phase::Listening => self.stop_listening(cx),
             Phase::Thinking => {}
             Phase::Idle => {
-                if self.window_listens(cx) {
+                if press != Press::Prepare && self.window_listens(cx) {
                     self.listen_for_window(false, cx);
                     self.pressed = Some(Instant::now());
                     return;
                 }
-                if dictate {
-                    self.start_voice(Mode::Dictation, cx);
-                } else {
-                    self.start_listening(cx);
+                match press {
+                    Press::Dictate => self.start_voice(Mode::Dictation, cx),
+                    Press::Ask => self.start_listening(cx),
+                    Press::Prepare => self.start_preparing(cx),
                 }
                 self.pressed = Some(Instant::now());
             }
@@ -1078,6 +1150,10 @@ impl Island {
     /// The conversation takes it from there. Asked from the bar, it opens for that: on a
     /// new one, or on the one already in sight.
     fn heard_question(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(preparing) = self.preparing.take() {
+            self.heard_task(text, preparing, cx);
+            return;
+        }
         let asked_there = std::mem::take(&mut self.to_window);
         self.phase = Phase::Idle;
         let cut = self.meter.failed().then(|| t!("microphone.unplugged_midway"));
@@ -1165,9 +1241,109 @@ impl Island {
         }
     }
 
+    /// Records a task, and finds meanwhile where the agent it is for works.
+    fn start_preparing(&mut self, cx: &mut Context<Self>) {
+        self.start_listening(cx);
+        if self.phase != Phase::Listening {
+            return;
+        }
+        let to = Recipient { agent: self.target.clone(), app: self.writes_in.clone() };
+        let (agent, app) = (to.agent.clone(), to.app.as_ref().map(|(app, _)| *app));
+        let going = self.going.clone();
+        if let Ok(mut going) = going.lock() {
+            *going = Some(t!("brief.going").into());
+        }
+        let folders = std::thread::spawn(move || {
+            let folders = place::folders(app, agent.as_ref());
+            if let (Some(folder), Ok(mut going)) = (&folders.sure, going.lock()) {
+                *going = Some(t!("brief.going_for", project = brief::project(folder)));
+            }
+            folders
+        });
+        self.preparing = Some(Preparing { to, folders });
+    }
+
+    /// The window shows it from there on.
+    fn heard_task(&mut self, text: String, preparing: Preparing, cx: &mut Context<Self>) {
+        self.phase = Phase::Idle;
+        self.briefs += 1;
+        let number = self.briefs;
+        let reader = brief_for::reader(&self.voice.config().brief_for, None);
+        self.brief = Some(Brief::new(text, preparing.to, reader, number));
+        if self.meter.failed() {
+            self.notice = Some(Notice::text(t!("microphone.unplugged_midway")));
+        }
+        self.open_window(Page::Brief, None, cx);
+        let finding = cx.background_spawn(async move { preparing.folders.join().unwrap_or_default() });
+        cx.spawn(async move |this, cx| {
+            let folders = finding.await;
+            let _ = this.update(cx, |island, cx| {
+                // Another task, or another folder, came first.
+                let Some(brief) = island.brief.as_mut().filter(|brief| brief.number == number) else { return };
+                brief.reader = brief_for::reader(&island.voice.config().brief_for, folders.agent.as_deref());
+                if let Some(folder) = brief.found(folders) {
+                    island.look_in(folder, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn brief(&self) -> Option<&Brief> {
+        self.brief.as_ref()
+    }
+
+    /// Has Claude Code look through that folder for the task.
+    pub fn look_in(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        let Some(brief) = &mut self.brief else { return };
+        self.briefs += 1;
+        let number = self.briefs;
+        let stop = brief.search(folder.clone(), number);
+        let (task, config) = (brief.task.clone(), self.voice.config().clone());
+        let search = cx.background_spawn(async move { brief::write(&task, &folder, &config, &stop) });
+        cx.spawn(async move |this, cx| {
+            let result = search.await;
+            let _ = this.update(cx, |island, cx| {
+                let done = island.brief.as_mut().is_some_and(|brief| brief.finish(number, result));
+                let closed = island.control.as_ref().is_none_or(|(_, control)| control.upgrade().is_none());
+                if done && closed {
+                    island.open_window(Page::Brief, None, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn stop_brief(&mut self, cx: &mut Context<Self>) {
+        if let Some(brief) = &mut self.brief {
+            brief.stop();
+        }
+        cx.notify();
+    }
+
+    /// The user changed it.
+    pub fn correct_brief(&mut self, text: String) {
+        if let Some(brief) = &mut self.brief {
+            brief.text = text;
+        }
+    }
+
+    /// Writes it for the agent the user was with when saying the task. Nothing is sent.
+    pub fn hand_over_brief(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(to) = self.brief.as_ref().map(|brief| brief.to.clone()) else { return };
+        self.write_for(text, to.agent, to.app.map(|(app, _)| app), cx);
+    }
+
     /// Writes an answer where the user works. Nothing is sent.
     pub fn hand_over(&mut self, text: String, cx: &mut Context<Self>) {
-        let (to, app) = (self.target.clone(), self.writes_in.as_ref().map(|(app, _)| *app));
+        self.write_for(text, self.target.clone(), self.writes_in.as_ref().map(|(app, _)| *app), cx);
+    }
+
+    fn write_for(&mut self, text: String, to: Option<Agent>, app: Option<Hwnd>, cx: &mut Context<Self>) {
         let config = self.voice.config().clone();
         let agent = to.clone();
         let writing = cx.background_spawn(async move {
@@ -1332,6 +1508,14 @@ impl Island {
                 });
                 self.remember("efforts", self.voice.config().efforts.clone());
             }
+            Action::BriefFor(reader) => {
+                if let Some(brief) = &mut self.brief {
+                    brief.write_for(reader);
+                }
+                let chosen = brief_for::remember(&self.voice.config().brief_for, reader);
+                self.voice.edit(|config| config.brief_for = chosen.clone());
+                self.remember("brief_for", chosen);
+            }
             Action::Speed(speed) => {
                 let Some(who) = self.asking().who else { return };
                 self.voice.edit(|config| match speed {
@@ -1419,10 +1603,11 @@ impl Island {
     }
 
     /// Their names and keys, as they could be registered.
-    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 3] {
+    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 4] {
         [
             (t!("bar.dictate"), self.dictate.map(|(_, keys)| keys)),
             (t!("bar.ask"), self.ask.map(|(_, keys)| keys)),
+            (t!("brief.shortcut"), self.prepare.map(|(_, keys)| keys)),
             (t!("bar.paste_last"), self.paste_last.map(|(_, keys)| keys)),
         ]
     }
@@ -1813,6 +1998,7 @@ impl Island {
         self.pressed = None;
         self.notice = None;
         self.to_window = false;
+        self.preparing = None;
         self.spoken.clear();
         self.heard.clear();
         self.levels = VecDeque::from(vec![0.0; BAR_COUNT]);
@@ -1852,6 +2038,7 @@ impl Island {
         }
         self.voice.cancel();
         self.end_voice();
+        self.preparing = None;
         if question {
             self.hovered = true;
             self.linger_ticks = LINGER_TICKS;
@@ -2249,7 +2436,7 @@ impl Island {
             },
             in_use: false,
             dim: false,
-            aside: to.as_ref().map_or(Aside::Nothing, |agent| Aside::Project(agent.project.clone())),
+            aside: to.as_ref().map_or(Aside::Nothing, |agent| Aside::Project(agent.place())),
             action: Action::Target(to),
         };
         let found = orca::found();
@@ -2261,7 +2448,12 @@ impl Island {
         let focused = choice(t!("send.focused_app").into(), says.into(), None);
         let agents = found.into_iter().take(MAX_AGENTS);
         let agents = agents.map(|agent| {
-            let says = t!("send.agent_says", details = agent.details());
+            let details = agent.details();
+            let says = match self.voice.config().send.as_str() {
+                "direct" => t!("send.agent_direct", details = details),
+                "voice" => t!("send.agent_voice", details = details),
+                _ => t!("send.agent_click", details = details),
+            };
             choice(agent.title().to_string(), says, Some(agent))
         });
         std::iter::once(focused).chain(agents).collect()
@@ -2283,7 +2475,11 @@ impl Island {
         match settings.menu {
             _ if settings.entering.is_some() => MENU_PAD + MENU_ROW_H + 50.0,
             Menu::Home => 2.0 * MENU_PAD + (5.0 + f32::from(u8::from(orca::installed()))) * MENU_ROW_H + 9.0,
-            _ => MENU_PAD + MENU_ROW_H + self.menu_choices(settings).len() as f32 * MENU_ROW_H + MENU_SAYS_H,
+            _ => {
+                let choices = self.menu_choices(settings).len();
+                let group = if settings.menu == Menu::Target && choices > 1 { MENU_GROUP_H } else { 0.0 };
+                MENU_PAD + MENU_ROW_H + choices as f32 * MENU_ROW_H + group + MENU_SAYS_H
+            }
         }
     }
 
@@ -2337,8 +2533,22 @@ impl Island {
             (None, Some(message)) => message.clone(),
             _ => choices.iter().find(|c| c.picked).map_or(String::new(), |c| c.says.clone()),
         };
-        let rows: Vec<_> =
+        let mut rows: Vec<_> =
             choices.into_iter().enumerate().map(|(at, choice)| self.menu_choice(at, choice, cx)).collect();
+        // The app in front is one thing; the agents below may be out of sight.
+        if settings.menu == Menu::Target && rows.len() > 1 {
+            let group = div()
+                .flex_none()
+                .h(px(MENU_GROUP_H))
+                .pl(px(25.))
+                .pb(px(3.))
+                .flex()
+                .items_end()
+                .text_size(px(12.))
+                .text_color(rgb(color::MUTED_FG))
+                .child(t!("send.in_orca"));
+            rows.insert(1, group.into_any_element());
+        }
         menu.child(Self::menu_title(title.to_string(), cx)).children(rows).child(
             div()
                 .px(px(10.))
@@ -2425,7 +2635,7 @@ impl Island {
             Aside::Project(name) => Some(
                 div()
                     .flex_none()
-                    .max_w(px(130.))
+                    .max_w(px(150.))
                     .text_size(px(12.))
                     .text_color(rgb(color::MUTED_FG))
                     .overflow_hidden()
@@ -2723,7 +2933,7 @@ impl Island {
 
     fn render_listening(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dictation = self.mode == Some(Mode::Dictation);
-        let going = self.going().filter(|_| dictation);
+        let going = self.going().filter(|_| dictation || self.preparing.is_some());
         // The latest words matter most: with the place beside them, fewer of the first.
         let room = if going.is_some() { 26 } else { 38 };
         let middle = div().flex_1().min_w_0().flex().items_center().justify_center().gap(px(10.));

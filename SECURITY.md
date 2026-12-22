@@ -26,6 +26,13 @@ Only the latest version is fixed.
   with their tools taken away except web search, and every permission they ask for is
   refused: a web page they read must not be able to make them read your files or run a
   command. A drawing they return is refused if it refers to anything outside itself.
+- **Preparing a task** is the exception, and only happens when you ask for it: Claude Code
+  is started in the folder of your project, shown in the panel, to read and search its
+  files. It gets no web, no command and no writing, none of the project's own settings,
+  hooks or servers, and Claude Code itself keeps it inside that folder (`--restricted`).
+  Files that usually hold secrets are left out by name (`SECRETS` in `src/tools.rs`): a
+  secret written in an ordinary file is not recognised. A file of the project may carry
+  orders and twist the prompt, so nothing is pasted before you have read it.
 - **Conversations** are kept in `%APPDATA%\notchvox\conversations.db`, not encrypted.
   Dictations are never kept.
 - **Crashes** leave a trace in `%APPDATA%\notchvox\crash.log`, on this PC only: the

@@ -23,11 +23,19 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// It takes 0.7 s when all is well.
 const LIMIT: Duration = Duration::from_secs(8);
 
+/// A paired server.
+#[derive(Clone, Debug, PartialEq)]
+struct Server {
+    id: String,
+    /// As the user calls it in Orca.
+    name: String,
+}
+
 /// An agent in one of Orca's terminals.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Agent {
-    /// The paired server it runs on. `None` on this PC.
-    server: Option<String>,
+    /// Where it runs. `None` on this PC.
+    server: Option<Server>,
     /// Orca's name for the terminal. Gone once the terminal is closed.
     handle: String,
     /// « Claude »
@@ -35,6 +43,8 @@ pub struct Agent {
     /// As Orca calls it.
     pub project: String,
     branch: String,
+    /// The whole path, on the machine it runs on.
+    folder: String,
     /// What it works on: the title of its terminal. Empty when it has none.
     about: String,
 }
@@ -49,13 +59,19 @@ impl Agent {
         if self.about.is_empty() { &self.name } else { &self.about }
     }
 
-    /// « Claude, branche main »
+    /// « Claude sur dev, branche main »
     pub fn details(&self) -> String {
-        if self.branch.is_empty() {
-            self.name.clone()
-        } else {
-            t!("orca.on_branch", name = self.name, branch = self.branch)
-        }
+        let name = match &self.server {
+            Some(server) => t!("orca.on_server", name = self.name, server = server.name),
+            None => self.name.clone(),
+        };
+        if self.branch.is_empty() { name } else { t!("orca.on_branch", name = name, branch = self.branch) }
+    }
+
+    /// « hemet · dev », and the project alone on this PC.
+    pub fn place(&self) -> String {
+        let server = self.server.as_ref().map_or("", |server| &server.name);
+        [self.project.as_str(), server].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
     }
 
     /// What Orca writes above its terminal contains its title.
@@ -71,8 +87,14 @@ impl Agent {
             name: "Claude".into(),
             project: "site".into(),
             branch: "main".into(),
+            folder: String::new(),
             about: title.into(),
         }
+    }
+
+    /// Where it works, when that is on this PC.
+    pub fn folder(&self) -> Option<PathBuf> {
+        (self.server.is_none() && !self.folder.is_empty()).then(|| PathBuf::from(&self.folder))
     }
 
     /// The same terminal. Agents change their title as they work.
@@ -105,20 +127,7 @@ pub fn look() {
     let lists: Vec<Vec<Agent>> = std::thread::scope(|scope| {
         let looks: Vec<_> = std::iter::once(None)
             .chain(servers.iter().map(Some))
-            .map(|server| {
-                scope.spawn(move || {
-                    let server = server.map(String::as_str);
-                    let ask = |list: &'static [&'static str]| run(server, list).unwrap_or_default();
-                    std::thread::scope(|scope| {
-                        let places = scope.spawn(|| ask(&["worktree", "list"]));
-                        let projects = scope.spawn(|| ask(&["project", "list"]));
-                        let terminals = ask(&["terminal", "list"]);
-                        let (places, projects) = (places.join(), projects.join());
-                        let names = names(&places.unwrap_or_default(), &projects.unwrap_or_default());
-                        agents(&terminals, server, &names)
-                    })
-                })
-            })
+            .map(|server| scope.spawn(move || look_on(server)))
             .collect();
         looks.into_iter().map(|look| look.join().unwrap_or_default()).collect()
     });
@@ -128,6 +137,24 @@ pub fn look() {
     LOOKED.store(true, Ordering::Relaxed);
 }
 
+/// Those of this PC, right now, in about a second: a server that is away takes much longer
+/// to say nothing.
+pub fn here() -> Vec<Agent> {
+    if installed() { look_on(None) } else { vec![] }
+}
+
+fn look_on(server: Option<&Server>) -> Vec<Agent> {
+    let ask = |list: &'static [&'static str]| run(server, list).unwrap_or_default();
+    std::thread::scope(|scope| {
+        let places = scope.spawn(|| ask(&["worktree", "list"]));
+        let projects = scope.spawn(|| ask(&["project", "list"]));
+        let terminals = ask(&["terminal", "list"]);
+        let (places, projects) = (places.join(), projects.join());
+        let names = names(&places.unwrap_or_default(), &projects.unwrap_or_default());
+        agents(&terminals, server, &names)
+    })
+}
+
 /// Types `text` where the agent takes its messages, and sends it if asked to.
 pub fn write(agent: &Agent, text: &str, send: bool) -> anyhow::Result<()> {
     let text = payload(text, send);
@@ -135,12 +162,12 @@ pub fn write(agent: &Agent, text: &str, send: bool) -> anyhow::Result<()> {
     if send {
         arguments.push("--enter");
     }
-    run(agent.server.as_deref(), &arguments).map(|_| ())
+    run(agent.server.as_ref(), &arguments).map(|_| ())
 }
 
 /// Presses Enter for what is already typed there.
 pub fn send(agent: &Agent) -> anyhow::Result<()> {
-    run(agent.server.as_deref(), &["terminal", "send", "--terminal", &agent.handle, "--enter"]).map(|_| ())
+    run(agent.server.as_ref(), &["terminal", "send", "--terminal", &agent.handle, "--enter"]).map(|_| ())
 }
 
 /// A new line must not send the first half of the text. With Enter, Orca sees to
@@ -155,9 +182,13 @@ fn payload(text: &str, send: bool) -> String {
     if text.starts_with('-') { format!(" {text}") } else { text }
 }
 
-fn servers(hosts: &Value) -> Vec<String> {
+fn servers(hosts: &Value) -> Vec<Server> {
+    let server = |host: &Value| {
+        let id = host["id"].as_str()?;
+        Some(Server { id: id.into(), name: host["name"].as_str().unwrap_or(id).into() })
+    };
     let hosts = hosts["hosts"].as_array().into_iter().flatten();
-    hosts.filter(|h| h["kind"] == "environment").filter_map(|h| h["id"].as_str().map(String::from)).collect()
+    hosts.filter(|h| h["kind"] == "environment").filter_map(server).collect()
 }
 
 /// The project of each place Orca works in. A copy made for a branch has a folder of
@@ -171,7 +202,7 @@ fn names(places: &Value, projects: &Value) -> HashMap<String, String> {
     all(places, "worktrees").iter().filter_map(name).collect()
 }
 
-fn agents(list: &Value, server: Option<&str>, projects: &HashMap<String, String>) -> Vec<Agent> {
+fn agents(list: &Value, server: Option<&Server>, projects: &HashMap<String, String>) -> Vec<Agent> {
     let agent = |terminal: &Value| {
         // A plain shell has none: a sentence typed there would be a command.
         let kind = terminal["agentIdentity"].as_str().filter(|kind| !kind.is_empty())?;
@@ -183,15 +214,16 @@ fn agents(list: &Value, server: Option<&str>, projects: &HashMap<String, String>
         let title = terminal["title"].as_str().map(str::trim).unwrap_or_default();
         // « claude », or « Claude Code », says nothing more.
         let says_nothing = title.eq_ignore_ascii_case(kind) || title.eq_ignore_ascii_case(&format!("{kind} code"));
-        let folder = terminal["worktreePath"].as_str().unwrap_or_default().trim_end_matches(['/', '\\']);
-        let folder = folder.rsplit(['/', '\\']).next().unwrap_or_default();
+        let path = terminal["worktreePath"].as_str().unwrap_or_default().trim_end_matches(['/', '\\']);
+        let folder = path.rsplit(['/', '\\']).next().unwrap_or_default();
         let project = terminal["worktreeId"].as_str().and_then(|id| projects.get(id));
         Some(Agent {
-            server: server.map(String::from),
+            server: server.cloned(),
             handle: terminal["handle"].as_str()?.into(),
             name,
             project: project.map_or(folder, String::as_str).to_string(),
             branch: terminal["branch"].as_str().unwrap_or_default().trim_start_matches("refs/heads/").to_string(),
+            folder: path.to_string(),
             about: if says_nothing { String::new() } else { title.to_string() },
         })
     };
@@ -208,11 +240,11 @@ fn program() -> Option<PathBuf> {
 }
 
 /// Runs one command of Orca's, and returns its `result`.
-fn run(server: Option<&str>, arguments: &[&str]) -> anyhow::Result<Value> {
+fn run(server: Option<&Server>, arguments: &[&str]) -> anyhow::Result<Value> {
     let mut command = Command::new(program().context(t!("orca.missing"))?);
     command.args(arguments).arg("--json");
     if let Some(server) = server {
-        command.args(["--environment", server]);
+        command.args(["--environment", &server.id]);
     }
     // Its answer is small: the pipe holds it until the end.
     let mut child = command
@@ -275,15 +307,23 @@ mod tests {
         ]});
         let places = json!({ "worktrees": [{ "id": "fix-menu", "projectId": "p1" }, { "id": "x", "projectId": "?" }] });
         let projects = json!({ "projects": [{ "id": "p1", "displayName": "opentrack" }] });
-        let found = agents(&list, Some("s"), &names(&places, &projects));
+        let dev = Server { id: "e1".into(), name: "dev".into() };
+        let found = agents(&list, Some(&dev), &names(&places, &projects));
         // The copy « fix-menu » belongs to opentrack. A place Orca does not name keeps its folder.
         assert_eq!(found.iter().map(Agent::label).collect::<Vec<_>>(), ["opentrack, Claude", "site, Page d'accueil"]);
-        assert_eq!(found[0].details(), "Claude, branche main");
+        // A server is called by its name, never by its number.
+        assert_eq!(found[0].details(), "Claude sur dev, branche main");
+        assert_eq!(found[0].place(), "opentrack · dev");
+        // On a server, its folder is not one of this PC.
+        assert_eq!(found[0].folder(), None);
+        let here = agents(&list, None, &HashMap::new());
+        assert_eq!((here[0].details(), here[0].place()), ("Claude, branche main".into(), "fix-menu".into()));
+        assert_eq!(here[0].folder(), Some(PathBuf::from("/home/ada/lab/fix-menu")));
         let renamed = Agent { about: "Autre chose".into(), ..found[0].clone() };
         assert!(renamed.is(&found[0]) && !renamed.is(&found[1]));
 
-        let hosts = json!({ "hosts": [{ "kind": "local", "id": "local" }, { "kind": "environment", "id": "e1" }] });
-        assert_eq!(servers(&hosts), ["e1"]);
+        let hosts = json!({ "hosts": [{ "kind": "local", "id": "local" }, { "kind": "environment", "id": "e1", "name": "dev" }] });
+        assert_eq!(servers(&hosts), [dev]);
     }
 
     #[test]
