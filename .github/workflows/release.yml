@@ -17,12 +17,10 @@ defaults:
     shell: pwsh
 
 jobs:
-  # Runs the code of every dependency: no secret here, and nothing it can write to.
-  build:
+  # These two run the code of every dependency: no secret here, and nothing to write to.
+  test:
     runs-on: windows-latest
-    timeout-minutes: 60
-    outputs:
-      program: ${{ steps.program.outputs.artifact-id }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Check the version and its changelog
@@ -36,6 +34,15 @@ jobs:
           }
       - name: Test
         run: cargo test --locked
+
+  build:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 45
+    outputs:
+      program: ${{ steps.program.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
       - name: Build the release
         run: cargo build --release --locked
       - name: Gather the licenses
