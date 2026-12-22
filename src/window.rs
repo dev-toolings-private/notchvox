@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -30,6 +30,8 @@ use crate::{crash, history, places, startup, viewer};
 #[path = "chat.rs"]
 mod chat;
 use chat::Chat;
+#[path = "brief_page.rs"]
+mod brief_page;
 pub use chat::demo_talks;
 
 /// A panel one carries around, not a place to go to. It can still be made as large as
@@ -68,6 +70,8 @@ const LEVELS: usize = 32;
 #[derive(Clone, Copy, PartialEq)]
 pub enum Page {
     Talk,
+    /// A task being prepared for an agent.
+    Brief,
     Settings,
     Diagnostic,
     /// The first launch.
@@ -188,6 +192,11 @@ pub struct Control {
     models_open: bool,
     ticks: u32,
     chat: Chat,
+    /// The prompt being read, the search it comes from, and whether it was copied.
+    brief_field: Entity<TextareaState>,
+    /// The search and the model whose text is in the field.
+    brief_shown: Option<(u64, &'static str)>,
+    brief_copied: bool,
     /// The side is shown over the page, when the window is narrow.
     list_open: bool,
     /// It is shown beside the page, when the window is wide.
@@ -254,6 +263,9 @@ impl Control {
             models_open: false,
             ticks: 0,
             chat,
+            brief_field: brief_page::field(window, cx),
+            brief_shown: None,
+            brief_copied: false,
             list_open: false,
             side_open: !places::read().side_closed,
             side_moved: None,
@@ -330,6 +342,7 @@ impl Control {
             hwnd.keep_on_top(on_top);
         }
         let moved = self.follow_talk(window, cx);
+        self.follow_brief(window, cx);
         if let Some(test) = &self.test {
             self.levels.pop_front();
             self.levels.push_back(test.level());
@@ -529,6 +542,7 @@ impl Control {
         let beside = wide && self.side_open;
         let title = match self.page {
             Page::Talk => self.talk_title(),
+            Page::Brief => t!("brief.title").to_string(),
             Page::Settings => t!("bar.settings").to_string(),
             Page::Diagnostic => t!("window.diagnostic").to_string(),
             Page::Welcome => "Notchvox".to_string(),
@@ -773,8 +787,11 @@ impl Control {
                 .child(div().flex_1())
                 .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic));
         }
+        // The last one, while Notchvox runs.
+        let prepared = self.island.upgrade().is_some_and(|island| island.read(cx).brief().is_some());
         side
             .child(item(t!("talk.new"), "icons/square-pen.svg", Page::Talk))
+            .children(prepared.then(|| item(t!("brief.title"), "icons/list-checks.svg", Page::Brief)))
             .child(self.find_field())
             .child(talks)
             .child(div().h(px(8.)).flex_none())
@@ -970,7 +987,7 @@ impl Control {
     }
 
     /// Each shortcut and its keys, or why it has none.
-    fn shortcut_rows(shortcuts: [(&'static str, Option<&'static [&'static str]>); 3]) -> Vec<AnyElement> {
+    fn shortcut_rows(shortcuts: [(&'static str, Option<&'static [&'static str]>); 4]) -> Vec<AnyElement> {
         shortcuts
             .into_iter()
             .map(|(name, keys)| {
@@ -1711,6 +1728,7 @@ impl Render for Control {
                 f32::from(window.viewport_size().height),
                 cx,
             ),
+            Page::Brief => sheet("brief-page", self.brief_page(cx)),
             Page::Settings => sheet("settings-page", self.settings_page(cx)),
             Page::Diagnostic => sheet("diagnostic-page", self.diagnostic_page(cx)),
             Page::Welcome => sheet("welcome-page", self.welcome_page(cx)),

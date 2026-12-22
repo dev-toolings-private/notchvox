@@ -5,6 +5,8 @@ mod acp;
 mod agent;
 mod answer;
 mod audio;
+mod brief;
+mod brief_for;
 mod cloud;
 mod config;
 mod context;

@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::mem::ManuallyDrop;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowText
 
 use crate::context::{self, Embedded};
 use crate::orca::{self, Agent};
+use crate::win::Hwnd;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
@@ -105,6 +106,141 @@ fn holds_an_agent(terminal: &Embedded, agents: &[Agent]) -> bool {
     names_an_agent(&terminal.name) || names_an_agent(title) || agents.iter().any(|agent| agent.is_titled(title))
 }
 
+/// Where an agent may be at work.
+#[derive(Debug, Default, PartialEq)]
+pub struct Folders {
+    /// The one of the agent the user has in sight.
+    pub sure: Option<PathBuf>,
+    /// Every folder with an agent, the closest to that window first, to choose from.
+    pub all: Vec<PathBuf>,
+    /// The agent in sight, when its name is known: « Claude », « codex ».
+    pub agent: Option<String>,
+}
+
+/// The folder of the agent in that window, or of `to`. Takes about a second with
+/// Orca: not to be called from the UI thread.
+pub fn folders(window: Option<Hwnd>, to: Option<&Agent>) -> Folders {
+    let mut close = Vec::new();
+    let mut sure = false;
+    let mut name = to.map(|agent| agent.name.clone());
+    let mut in_orca = orca::found();
+    let all = processes();
+    let sessions = sessions(&all);
+    if let Some(agent) = to {
+        close.extend(agent.folder());
+        sure = true;
+    } else if let Some(window) = window.map(Hwnd::hwnd) {
+        let mut process = 0;
+        // SAFETY: accepts any window, even one that has just closed.
+        unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+        if all.iter().any(|p| p.id == process && p.name == "orca") {
+            // First: the user may leave it while Orca answers.
+            let terminal = context::embedded_terminal();
+            in_orca = orca::here();
+            let shown = terminal.and_then(|terminal| terminal.title).unwrap_or_default();
+            let seen: Vec<&Agent> = in_orca.iter().filter(|agent| agent.is_titled(&shown)).collect();
+            name = seen.first().map(|agent| agent.name.clone());
+            close.extend(seen.into_iter().filter_map(Agent::folder));
+            sure = true;
+        } else {
+            let title = title(window);
+            name = look(&all, process, &title, &console_titles).1.map(String::from);
+            let (tabs, seen) = tabs_of(&all, process, &title, &console_titles);
+            close = below_of(&all, &tabs, &sessions);
+            sure = seen;
+        }
+    }
+    let running = in_orca.into_iter().filter_map(|agent| agent.folder());
+    let others = sessions.into_iter().map(|(_, folder)| folder).chain(running);
+    Folders { agent: name, ..settle(close, sure, others, &is_a_project) }
+}
+
+/// One folder in sight is the good one. With none, or several, the user chooses.
+fn settle(
+    close: Vec<PathBuf>,
+    sure: bool,
+    others: impl Iterator<Item = PathBuf>,
+    is_a_project: &dyn Fn(&Path) -> bool,
+) -> Folders {
+    let mut all: Vec<PathBuf> = Vec::new();
+    let mut add = |folders: &mut dyn Iterator<Item = PathBuf>| {
+        for folder in folders {
+            if !all.contains(&folder) && is_a_project(&folder) {
+                all.push(folder);
+            }
+        }
+        all.len()
+    };
+    let near = add(&mut close.into_iter());
+    add(&mut { others });
+    Folders { sure: all.first().filter(|_| sure && near == 1).cloned(), all, agent: None }
+}
+
+/// Not the whole personal folder, nor a drive: far too much to look through, and to show.
+pub fn is_a_project(folder: &Path) -> bool {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    // Where the assistants answer questions: see `tools.rs`.
+    let ours = folder.starts_with(std::env::temp_dir());
+    folder.is_absolute() && folder.parent().is_some() && !home.starts_with(folder) && !ours && folder.is_dir()
+}
+
+/// The shell of the tab in sight, or the whole app when it is not a terminal. `false` when
+/// it cannot tell which tab that is: these are all of them.
+fn tabs_of(
+    all: &[Process],
+    front: u32,
+    title: &str,
+    titles: &dyn Fn(&[u32]) -> HashMap<u32, String>,
+) -> (Vec<u32>, bool) {
+    if !all.iter().any(|p| p.id == front && TERMINALS.contains(&p.name.as_str())) {
+        return (vec![front], true);
+    }
+    let tabs: Vec<u32> = all
+        .iter()
+        .filter(|p| p.parent == front && p.id != front && p.name != "openconsole" && p.name != "conhost")
+        .map(|p| p.id)
+        .collect();
+    if tabs.len() < 2 {
+        // A shell in a window of its own has no tab: it is the one in front.
+        return (if tabs.is_empty() { vec![front] } else { tabs }, true);
+    }
+    let shown = in_sight(&tabs, title, titles);
+    if shown.is_empty() { (tabs, false) } else { (shown, true) }
+}
+
+/// The folders of the sessions that run from one of `tops`.
+fn below_of(all: &[Process], tops: &[u32], sessions: &[(u32, PathBuf)]) -> Vec<PathBuf> {
+    let mut below = tops.to_vec();
+    let mut at = 0;
+    while at < below.len() {
+        let of = below[at];
+        let children: Vec<u32> = all.iter().filter(|p| p.parent == of && !below.contains(&p.id)).map(|p| p.id).collect();
+        below.extend(children);
+        at += 1;
+    }
+    sessions.iter().filter(|(id, _)| below.contains(id)).map(|(_, folder)| folder.clone()).collect()
+}
+
+/// Where each Claude Code of this PC works, by its process. It writes that itself, in a
+/// file per session. Not documented: without them, the user chooses the folder.
+fn sessions(all: &[Process]) -> Vec<(u32, PathBuf)> {
+    let settings = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|folder| !folder.is_empty()).map(PathBuf::from);
+    let home = || PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join(".claude");
+    let Ok(files) = std::fs::read_dir(settings.unwrap_or_else(home).join("sessions")) else { return vec![] };
+    files
+        .flatten()
+        .filter(|file| file.path().extension().is_some_and(|kind| kind == "json"))
+        .filter_map(|file| session(&std::fs::read_to_string(file.path()).ok()?))
+        // One that stopped at once leaves its file, and Windows gives its number to another.
+        .filter(|(id, _)| all.iter().any(|p| p.id == *id && ["claude", "node", "bun"].contains(&p.name.as_str())))
+        .collect()
+}
+
+fn session(file: &str) -> Option<(u32, PathBuf)> {
+    let session: serde_json::Value = serde_json::from_str(file).ok()?;
+    Some((session["pid"].as_u64()?.try_into().ok()?, session["cwd"].as_str()?.into()))
+}
+
 struct Process {
     id: u32,
     parent: u32,
@@ -145,12 +281,9 @@ fn look(
         // that title: so the tab in sight is the one whose console has the window's title.
         _ if tabs.iter().all(|(_, agent)| agent.is_none()) => (Place::Shell, None),
         _ => {
-            let consoles = titles(&tabs.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-            let shown = title.trim();
-            let in_sight: Vec<_> = tabs
-                .iter()
-                .filter(|(id, _)| consoles.get(id).is_some_and(|its| !its.trim().is_empty() && shown.ends_with(its.trim())))
-                .collect();
+            let ids: Vec<u32> = tabs.iter().map(|(id, _)| *id).collect();
+            let shown = in_sight(&ids, title, titles);
+            let in_sight: Vec<_> = tabs.iter().filter(|(id, _)| shown.contains(id)).collect();
             // Two tabs of the same title, one of them a shell: Enter must not run a command.
             match in_sight.as_slice() {
                 [first, ..] if in_sight.iter().all(|(_, agent)| agent.is_some()) => (Place::Agent, first.1),
@@ -158,6 +291,16 @@ fn look(
             }
         }
     }
+}
+
+/// The tabs whose console has the title of the window. Several may have the same.
+fn in_sight(tabs: &[u32], title: &str, titles: &dyn Fn(&[u32]) -> HashMap<u32, String>) -> Vec<u32> {
+    let consoles = titles(tabs);
+    // The sign turns while Claude Code works: it may have moved between the two readings.
+    let bare = |title: &str| title.trim().trim_start_matches(is_sign).trim().to_string();
+    let shown = bare(title);
+    let has_it = |its: &String| !bare(its).is_empty() && shown.ends_with(&bare(its));
+    tabs.iter().copied().filter(|id| consoles.get(id).is_some_and(has_it)).collect()
 }
 
 /// The first agent among what runs from `tab`.
@@ -249,6 +392,10 @@ pub fn print_console_titles(processes: &[String]) {
     }
 }
 
+fn is_sign(c: char) -> bool {
+    c == '✳' || ('\u{2801}'..='\u{28ff}').contains(&c)
+}
+
 /// Agents name the window they run in, even through SSH. Claude Code starts its
 /// titles with a star, or with a turning sign while it works.
 fn names_an_agent(title: &str) -> bool {
@@ -256,8 +403,7 @@ fn names_an_agent(title: &str) -> bool {
 }
 
 fn agent_named(title: &str) -> Option<&'static str> {
-    let sign = |c: char| c == '✳' || ('\u{2801}'..='\u{28ff}').contains(&c);
-    if title.trim_start().starts_with(sign) {
+    if title.trim_start().starts_with(is_sign) {
         return Some("claude");
     }
     let words = title.to_lowercase();
@@ -328,6 +474,60 @@ mod tests {
         let tabs = [&agent[..], &[(5, 1, "cmd")]].concat();
         assert_eq!(place(&all(&tabs), 1, "cmd"), Place::Shell);
         assert_eq!(place(&all(&tabs), 1, "✳ Corrige la pagination"), Place::Agent);
+    }
+
+    #[test]
+    fn finds_the_folder_of_the_agent_in_sight() {
+        // Two tabs with Claude Code, one with a shell, and another agent elsewhere.
+        let wt = all(&[
+            (1, 0, "windowsterminal"),
+            (2, 1, "openconsole"),
+            (3, 1, "pwsh"),
+            (4, 3, "claude"),
+            (5, 1, "pwsh"),
+            (6, 5, "node"),
+            (7, 1, "cmd"),
+            (8, 0, "code"),
+            (9, 8, "claude"),
+        ]);
+        let sessions = [(4, "site"), (6, "api"), (9, "docs")].map(|(id, folder)| (id, PathBuf::from(folder)));
+        let titles = |_: &[u32]| {
+            [(3, "✳ Page d'accueil"), (5, "⠐ Pagination"), (7, "cmd")].map(|(id, t)| (id, t.to_string())).into()
+        };
+        let look = |front: u32, title: &str| {
+            let (tabs, sure) = tabs_of(&wt, front, title, &titles);
+            let others = sessions.iter().map(|(_, folder)| folder.clone());
+            settle(below_of(&wt, &tabs, &sessions), sure, others, &|folder| folder != Path::new("docs") || front == 8)
+        };
+        let sure = |folders: &Folders| folders.sure.as_ref().map(|folder| folder.display().to_string());
+        assert_eq!(sure(&look(1, "✳ Page d'accueil")).as_deref(), Some("site"));
+        // Its sign turned meanwhile.
+        assert_eq!(sure(&look(1, "⠂ Pagination")).as_deref(), Some("api"));
+        // A shell in sight, or a tab it cannot tell: the user chooses, among the projects.
+        let shell = look(1, "cmd");
+        assert_eq!((sure(&shell), shell.all), (None, vec!["site".into(), "api".into()]));
+        assert_eq!(sure(&look(1, "?")), None);
+        assert_eq!(sure(&look(8, "main.rs")).as_deref(), Some("docs"));
+    }
+
+    /// `cargo test real_folders -- --ignored --nocapture`, from a Claude Code session.
+    #[test]
+    #[ignore = "needs Claude Code at work in this folder"]
+    fn real_folders() {
+        let start = Instant::now();
+        let found = folders(Hwnd::of_another_app(), None);
+        println!("{found:?} in {:?}", start.elapsed());
+        assert!(found.all.contains(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))));
+    }
+
+    #[test]
+    fn a_whole_disk_is_not_a_project() {
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert!(!is_a_project(&home) && !is_a_project(home.parent().unwrap()) && !is_a_project(Path::new(r"C:\")));
+        assert!(!is_a_project(&std::env::temp_dir()) && !is_a_project(Path::new("src")));
+        assert!(is_a_project(Path::new(env!("CARGO_MANIFEST_DIR"))));
+        assert_eq!(session(r#"{"pid":7,"cwd":"C:\\a","kind":"interactive"}"#), Some((7, r"C:\a".into())));
+        assert_eq!(session(r#"{"cwd":"C:\\a"}"#), None);
     }
 
     #[test]

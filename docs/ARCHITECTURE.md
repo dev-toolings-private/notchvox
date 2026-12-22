@@ -13,6 +13,50 @@ If the connection drops, the recording is sent again in full. If the server is a
 
 A question (Ctrl + Alt + M, the microphone button, or the dictation shortcut while the conversation is in front) takes the same path without cleanup or context, then goes to an assistant. When the server is away it falls back to Windows' online recognizer.
 
+## A task prepared for an agent
+
+Ctrl + Alt + P records like a question; the words then go to `brief.rs` instead of the conversation. The aim is to keep the search for files out of the agent's own context.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Island as island.rs
+    participant Place as place.rs
+    participant Scout as tools.rs (scout)
+    participant For as brief_for.rs
+    participant Page as brief_page.rs
+    User->>Island: Ctrl + Alt + P, then speaks
+    Island->>Place: folders(window, agent)
+    Place-->>Island: one sure folder, or several
+    Island->>Page: the words, once transcribed
+    opt no sure folder
+        User->>Page: chooses the folder
+    end
+    Island->>Scout: task, folder
+    Scout-->>For: the facts (Claude Code, read-only)
+    For-->>Page: the prompt, written for one model
+    opt another model
+        User->>Page: chooses it
+        Page->>For: the same facts, no new search
+        For-->>Page: its prompt
+    end
+    User->>Page: reads, corrects, clicks « Coller »
+    Page->>Island: hand_over_brief
+    Island->>User: written in the agent, not sent
+```
+
+- `place::folders` starts at key-down, on the window the user was in. In a terminal it takes the tab in sight, and the Claude Code below it: each one writes its process and its folder in `~/.claude/sessions/<pid>.json`. That format is not documented: without it, the user chooses. In Orca, the folder comes from `worktreePath`, for agents of this PC only. One folder in sight is searched at once; with none or several, the page lists those where an agent runs.
+- `place::is_a_project` refuses a drive, the personal folder and what is above it.
+- `tools::scout` starts Claude Code with `Read`, `Grep` and `Glob` alone. `--restricted` keeps them inside the folder, and `SECRETS` are denied to all three: checked on 2026-12-21 with 2.1.353, where without that list a plain `Grep` showed the content of a `.env`. A version that does not know `--restricted` is refused. `scout_for_real` (ignored) checks it again.
+- It has no web on purpose: whoever reads the files of the user must not be able to send them elsewhere.
+- `Brief::number` changes with each search: the answer of one that was stopped or replaced is dropped.
+- The prompt goes to whoever the user was with when speaking (`Recipient`), not to the app in front when it is ready.
+- The scout brings facts (`Goal`, `Where`, `Limits`, `Check`, `Command`, `Open`, `New look`); `brief_for::READERS` holds what differs between models, with its sources. Claude gets tags, GPT the four parts of the Codex guide; the sentences come from the guide of each model. OpenAI has none for Terra and Luna: theirs is deduced from the tasks it recommends them for. Read the guides again when a new version comes out.
+- Tried on 2026-12-21 on a tiny project with one question left open: Opus 5.6, Sonnet 5.6, Sol 6.2 and Astra 6.3 decided and said so, Fable 5.2 went on and asked, Terra 6.1 and Luna 6 asked before touching a file.
+- The agent in front decides the family (`Folders::agent`); `brief_for` in `config.toml` remembers one model for each.
+- English is asked for right after the request, not in `brief_prompt.txt`: there, 2 answers in 13 came back in French, against none in 10.
+- `brief_prompt.txt` asks for no limit but those that were said: the first version invented some.
+
 ## Who transcribes
 
 `voice.rs` takes one of two ways, chosen in the bar (`provider` in `config.toml`):
@@ -71,6 +115,7 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 | `mouse.rs` | the mouse button that dictates |
 | `i18n.rs`, `locales/*.toml` | every text of the app, one file per language |
 | `agent.rs` | who answers the questions, with which model; the conversation |
+| `brief.rs`, `brief_for.rs`, `brief_page.rs` | a task prepared for an agent; the model it is written for; its page |
 | `tools.rs`, `acp.rs` | Claude Code, Codex, Grok and OpenCode, as installed on the PC; the protocol OpenCode speaks |
 
 - A shortcut that another program owns is replaced by the next one on the list; the bar shows the real ones.
@@ -99,7 +144,7 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - The bar works on its own window through `Island::in_own_window`, never `update_in`: GPUI attaches an entity to the last window that drew it, and closing the ordinary window used to stop the bar for good.
 - The ordinary window's look follows [Monocode](https://github.com/hardbeat920/monocode)'s native app (MIT), without its code: the desktop blurred by Windows under a dark tint, one ink at several strengths (`ink` in `window.rs`), no system title bar, groups split by hairlines.
 - `build.rs` puts `assets/notchvox.ico` into the executable, as icon 1: windows and the icon by the clock both use it. `assets/logo.svg` is the drawing; at 16, 20 and 24 px the icon has a larger V and a lighter grey, so that it reads by the clock.
-- Web pages can carry orders for whoever reads them, so an assistant gets the web and nothing else. Claude Code and Grok get a list of allowed tools. Codex gets its command tool turned off and a read-only sandbox; a version without that switch is refused. OpenCode gets an agent of our own whose rules deny everything else, and `acp.rs` refuses every permission.
+- Web pages can carry orders for whoever reads them, so an assistant that answers gets the web and nothing else (`scout` gets the files, and no web). Claude Code and Grok get a list of allowed tools. Codex gets its command tool turned off and a read-only sandbox; a version without that switch is refused. OpenCode gets an agent of our own whose rules deny everything else, and `acp.rs` refuses every permission.
 - Grok speaks ACP too, but its tools can only be taken away on its command line. Codex has no ACP of its own.
 - Each assistant keeps its own conversation. When another one takes over, it is told the last ten exchanges.
 - OpenCode 2.6.4 was tried for real: questions, follow-ups, web, and a failed attempt to read a file. OpenCode 1, whose settings have other names, was only written from its documentation.

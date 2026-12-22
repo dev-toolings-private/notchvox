@@ -50,6 +50,13 @@ pub struct Config {
     pub efforts: BTreeMap<String, String>,
     /// Assistant -> `fast` or `ultrafast`, for the models that have it. It costs more.
     pub speeds: BTreeMap<String, String>,
+    /// The model of Claude Code that looks through a project to prepare a task.
+    pub brief_model: String,
+    /// The model a prepared task is written for, of `brief_for::READERS`: the last one
+    /// chosen, then the one for the agents of the other family.
+    pub brief_for: Vec<String>,
+    /// The language of what is prepared: `en`, or `task` for the one it was said in.
+    pub brief_language: String,
     /// Whether they may search the web.
     pub web: bool,
     /// Keep the conversations with the assistants on this PC. Else they are gone when
@@ -90,6 +97,9 @@ impl Default for Config {
             models: BTreeMap::new(),
             efforts: BTreeMap::new(),
             speeds: BTreeMap::new(),
+            brief_model: "claude-sonnet-5-5".into(),
+            brief_for: vec!["opus".into(), "sol".into()],
+            brief_language: "en".into(),
             web: true,
             keep_conversations: true,
             paste_delay_ms: 40,
