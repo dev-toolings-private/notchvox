@@ -247,6 +247,11 @@ pub fn new_id() -> String {
     now().to_string()
 }
 
+/// A question has no answer yet, in any conversation.
+pub fn is_waiting() -> bool {
+    with(|memory| !memory.pending.is_empty())
+}
+
 /// The latest first.
 pub fn titles() -> Vec<Title> {
     with(|memory| {

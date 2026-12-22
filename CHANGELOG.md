@@ -2,6 +2,16 @@
 
 What changed in each version of Notchvox, the newest first.
 
+## 0.1.2, 2026-12-22
+
+- **Update in one click**: when a newer version is out, a blue button appears in the
+  window and a blue dot on the bar. A click downloads it, checks its SHA-256 and restarts
+  Notchvox once nothing is in progress. Your settings, keys and conversations stay.
+- For that, the installed Notchvox asks GitHub once a day for the latest version. Nothing
+  about you is in the request, and **Settings → Privacy** turns it off.
+- API keys can also be given in **Settings → Assistant**, next to who answers. A key given
+  there does not change who transcribes.
+
 ## 0.1.1, 2026-12-22
 
 - **Prepare a task for an agent**: press **Ctrl + Alt + P** and say what you want. Claude

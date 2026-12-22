@@ -22,9 +22,10 @@ use crate::config::{self, Config};
 use crate::i18n::{self, LANGUAGES};
 use crate::island::{Action, Aside, Choice, Island, Settings, color};
 use crate::journal::{self, Dictation, seconds};
+use crate::keys;
 use crate::t;
 use crate::win::{self, Hwnd};
-use crate::{crash, history, places, startup, viewer};
+use crate::{crash, history, places, startup, update, viewer};
 
 // Next to this file, not in a folder of its own.
 #[path = "chat.rs"]
@@ -250,10 +251,10 @@ impl Control {
             island,
             page,
             // `NOTCHVOX_DEMO=window-privacy` shows that part, to check it without clicking.
-            part: if std::env::var("NOTCHVOX_DEMO").is_ok_and(|demo| demo == "window-privacy") {
-                Part::Privacy
-            } else {
-                Part::General
+            part: match std::env::var("NOTCHVOX_DEMO").as_deref() {
+                Ok("window-privacy") => Part::Privacy,
+                Ok("window-assistant") => Part::Assistant,
+                _ => Part::General,
             },
             settings: Settings::new(vec![], [false; PROVIDERS.len()]),
             key_input,
@@ -294,6 +295,11 @@ impl Control {
             Page::Talk => self.focus_question(window, cx),
             page => self.show(page, cx),
         }
+    }
+
+    /// A question is half written, or a key.
+    pub fn is_writing(&self, cx: &App) -> bool {
+        self.settings.entering.is_some() || self.chat.is_writing(cx)
     }
 
     /// What is said while it is in front is for the conversation.
@@ -445,6 +451,8 @@ impl Control {
             return;
         }
         self.settings.message = Some(t!("key.checking", name = provider.name));
+        // Given for the answers, a key does not change who transcribes.
+        let answers = self.page == Page::Settings && self.part == Part::Assistant;
         let check = cx.background_spawn(async move { Cloud::new(provider, &key).accept() });
         cx.spawn(async move |this, cx| {
             let result = check.await;
@@ -453,10 +461,18 @@ impl Control {
                     Ok(()) => {
                         control.settings.keys[at] = true;
                         let _ = control.island.update(cx, |island, cx| {
-                            island.use_provider(provider.id);
+                            if answers {
+                                island.read_keys_again();
+                            } else {
+                                island.use_provider(provider.id);
+                            }
                             island.look_for_assistants(cx);
                         });
-                        t!("key.ready", name = provider.name)
+                        if answers {
+                            t!("key.ready_answers", name = provider.name)
+                        } else {
+                            t!("key.ready", name = provider.name)
+                        }
                     }
                     Err(err) => t!("key.rejected", error = format_args!("{err:#}")),
                 });
@@ -548,6 +564,7 @@ impl Control {
             Page::Welcome => "Notchvox".to_string(),
         };
         let title = if title.is_empty() && !beside { "Notchvox".to_string() } else { title };
+        let update = (!beside).then(|| self.update_button(true, cx)).flatten();
         let shortcut = |id: &'static str, icon: &'static str, page: Page| {
             Self::title_button(id, icon).on_click(cx.listener(move |this, _, window, cx| match page {
                 Page::Talk => this.show_talk(None, window, cx),
@@ -610,6 +627,7 @@ impl Control {
                     .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
                     .window_control_area(WindowControlArea::Drag),
             )
+            .children(update.map(|button| div().h_full().px(px(6.)).flex().flex_none().items_center().child(button)))
             .children(shortcuts)
             .child(ends)
     }
@@ -725,6 +743,8 @@ impl Control {
     fn show_part(&mut self, part: Part, cx: &mut Context<Self>) {
         self.part = part;
         self.list_open = false;
+        // The field for a key is on two parts: it does not follow from one to the other.
+        (self.settings.entering, self.settings.message) = (None, None);
         self.show(Page::Settings, cx);
     }
 
@@ -785,7 +805,8 @@ impl Control {
                 .child(Self::quiet(t!("bar.settings")).px(px(10.)).pt(px(14.)).pb(px(6.)))
                 .children(parts)
                 .child(div().flex_1())
-                .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic));
+                .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic))
+                .children(self.update_button(false, cx));
         }
         // The last one, while Notchvox runs.
         let prepared = self.island.upgrade().is_some_and(|island| island.read(cx).brief().is_some());
@@ -797,6 +818,45 @@ impl Control {
             .child(div().h(px(8.)).flex_none())
             .child(item(t!("bar.settings"), "icons/settings-2.svg", Page::Settings))
             .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic))
+            .children(self.update_button(false, cx))
+    }
+
+    /// There only when a newer version is: at the foot of the side, or in the title bar
+    /// while the side is out of sight.
+    fn update_button(&self, small: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = update::state();
+        let label = Island::update_label()?;
+        let loading = matches!(state, update::State::Loading(_));
+        let icon = match state {
+            update::State::Ready | update::State::Failed(_) => "icons/refresh-cw.svg",
+            _ => "icons/cloud-download.svg",
+        };
+        let button = div()
+            .id(if small { "update-small" } else { "update" })
+            .flex()
+            .flex_none()
+            .items_center()
+            .rounded_full()
+            .bg(rgb(color::UPDATE))
+            .text_color(gpui_kit::white())
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .map(|s| {
+                if small {
+                    s.h(px(24.)).px(px(10.)).gap(px(6.)).text_size(px(12.))
+                } else {
+                    s.h(px(34.)).mt(px(8.)).px(px(13.)).gap(px(9.))
+                }
+            })
+            .map(|s| if loading { s } else { s.cursor_pointer().hover(|s| s.bg(rgb(color::UPDATE_OVER))) })
+            .child(svg().path(icon).flex_none().size(px(if small { 14. } else { 16. })).text_color(gpui_kit::white()))
+            .child(label)
+            .children((!small && !loading).then(|| div().flex_1().flex().justify_end().child(update::version())))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let _ = this.island.update(cx, |island, cx| island.update_now(cx));
+                cx.notify();
+            }));
+        Some(button.into_any_element())
     }
 
     /// A titled group of lines, split by hairlines.
@@ -945,10 +1005,51 @@ impl Control {
                 .into_any_element(),
         );
 
+        providers.extend(self.key_field(cx));
+        (microphones, providers)
+    }
+
+    /// The keys, for who answers: the same ones transcribe.
+    fn key_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        const IDS: [&str; PROVIDERS.len()] = ["key-0", "key-1", "key-2"];
+        let mut rows: Vec<_> = PROVIDERS
+            .iter()
+            .enumerate()
+            .map(|(at, provider)| {
+                let has_key = self.settings.keys[at];
+                let says = match has_key {
+                    true if keys::in_file(provider.variable).is_some() => t!("key.kept_in_file"),
+                    true => t!("key.kept"),
+                    false => t!("key.absent"),
+                };
+                Self::line()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(provider.name))
+                            .child(Self::quiet(says)),
+                    )
+                    .child(Self::button(
+                        IDS[at],
+                        if has_key { t!("key.change") } else { t!("key.add") },
+                        false,
+                        cx.listener(move |this, _, window, cx| this.enter_key(at, window, cx)),
+                    ))
+                    .into_any_element()
+            })
+            .collect();
+        rows.extend(self.key_field(cx));
+        rows
+    }
+
+    /// The field for the key being given, and what became of the last one.
+    fn key_field(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = vec![];
         if let Some(at) = self.settings.entering {
             let provider = &PROVIDERS[at];
             let shown = self.settings.key_shown;
-            providers.push(
+            rows.push(
                 Self::line()
                     .pl(px(42.))
                     .gap(px(8.))
@@ -980,10 +1081,9 @@ impl Control {
         }
         if let Some(text) = self.settings.message.clone() {
             let message = div().text_size(px(12.5)).text_color(rgb(color::WARNING)).child(text);
-            providers.push(Self::line().pl(px(42.)).child(message).into_any_element());
+            rows.push(Self::line().pl(px(42.)).child(message).into_any_element());
         }
-
-        (microphones, providers)
+        rows
     }
 
     /// Each shortcut and its keys, or why it has none.
@@ -1121,6 +1221,15 @@ impl Control {
             Self::switch_if(app, "context-text", t!("privacy.text"), text_says, app && text, set_text),
         ];
         privacy.extend(self.kept_talks(cx));
+        let this = cx.weak_entity();
+        let updates = island.read(cx).voice().config().updates;
+        privacy.push(Self::switch("updates", t!("update.look"), t!("update.look_says"), updates, move |on, _, cx| {
+            let on = *on;
+            let _ = this.update(cx, |control, cx| {
+                let _ = control.island.update(cx, |island, _| island.set_updates(on));
+                cx.notify();
+            });
+        }));
 
         let shortcuts = Self::shortcut_rows(shortcuts);
         let button =
@@ -1250,7 +1359,9 @@ impl Control {
             Part::Voice => page
                 .child(Self::group(t!("bar.transcribing"), providers))
                 .child(Self::group(t!("menu.microphone"), microphones)),
-            Part::Assistant => page.child(Self::group(t!("window.questions"), questions)),
+            Part::Assistant => page
+                .child(Self::group(t!("window.questions"), questions))
+                .child(Self::group(t!("key.group"), self.key_rows(cx))),
             Part::Keys => page
                 .child(Self::group(t!("window.shortcuts"), shortcuts).child(Self::quiet(t!("window.shortcuts_says"))))
                 .child(Self::group(t!("send.group"), vec![send])),

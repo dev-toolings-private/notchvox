@@ -60,8 +60,11 @@ irm https://github.com/dev-toolings-private/notchvox/releases/latest/download/ge
 
 This downloads the [latest release](https://github.com/dev-toolings-private/notchvox/releases/latest),
 checks its SHA-256 and puts Notchvox in `%LOCALAPPDATA%\Programs\Notchvox` for your user,
-without administrator rights, with a shortcut in the Start menu. Then it starts it. Run it
-again to update.
+without administrator rights, with a shortcut in the Start menu. Then it starts it.
+
+When a newer version is out, a blue **Update** button appears in the window and a blue dot
+on the bar: one click downloads it, checks it and restarts Notchvox. 0.1.1 and older do not
+have that button: run the line above again.
 
 To remove it and keep your settings:
 
@@ -194,6 +197,9 @@ it is plugged in.
 | Window title and text around the caret | never sent | your machine |
 | Questions | whoever answers: it may search the web, but sees neither your files nor your commands | the same, or your machine when your server answers |
 | Prepared tasks | what you said, and the files of the folder that Claude Code reads for it, go to Anthropic. It has no web, runs no command, and skips the usual places of secrets (`.env`, keys, credentials) | the same |
+
+The installed Notchvox also asks GitHub once a day whether a newer version is out. That
+request says nothing about you; **Settings → Privacy** turns it off.
 
 Conversations are kept on this PC, in `%APPDATA%\notchvox\conversations.db` (SQLite, not
 encrypted). **Settings → Privacy** stops keeping new ones or erases them all. Dictations

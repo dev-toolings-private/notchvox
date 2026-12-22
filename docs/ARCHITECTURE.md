@@ -57,6 +57,16 @@ sequenceDiagram
 - English is asked for right after the request, not in `brief_prompt.txt`: there, 2 answers in 13 came back in French, against none in 10.
 - `brief_prompt.txt` asks for no limit but those that were said: the first version invented some.
 
+## An update
+
+`update.rs` keeps one state for the whole app; the bar and the window draw it.
+
+- `Island::tick` asks for the latest release at the start, then every 24 hours, and an hour after a failure, which stays silent. Only an installed Notchvox does: one with `install.ps1` beside it. A build from the sources is never replaced.
+- A click downloads the archive, compares its SHA-256 with the one GitHub gives, and unpacks it with Windows' `tar.exe` in the temporary folder.
+- Then Notchvox waits: for a recording, an answer, a question half written, a prepared prompt. The button says « Restart » meanwhile, and a click on it does not wait.
+- `REPLACE` runs once Notchvox has quit and calls the `install.ps1` of the new version, so an old Notchvox does not need to know what a new one installs. The shortcut and the entry that starts with Windows are kept out of its reach. If it fails, what is installed starts again.
+- The program that starts reads `NOTCHVOX_UPDATED` to say whether the update worked.
+
 ## Who transcribes
 
 `voice.rs` takes one of two ways, chosen in the bar (`provider` in `config.toml`):

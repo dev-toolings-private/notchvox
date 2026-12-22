@@ -140,6 +140,11 @@ impl Chat {
         history::view(&self.talk).is_empty()
     }
 
+    /// A question is in the field, not sent yet.
+    pub(super) fn is_writing(&self, cx: &App) -> bool {
+        !self.question.read(cx).value().trim().is_empty()
+    }
+
     pub(super) fn translate(&self, window: &mut Window, cx: &mut Context<Control>) {
         self.question.update(cx, |question, cx| question.set_placeholder(t!("talk.hint"), window, cx));
         self.search.update(cx, |search, cx| search.set_placeholder(t!("picker.search"), window, cx));

@@ -66,6 +66,8 @@ brief_language = "en"
 # Keep the conversations on this PC, in conversations.db next to this file. false: the
 # new ones are gone when Notchvox quits.
 keep_conversations = true
+# Ask GitHub once a day whether a newer version is out. It is installed only when you click.
+updates = true
 
 # Delay after writing the clipboard, before Ctrl+V (Chromium / Electron read it late).
 paste_delay_ms = 40
