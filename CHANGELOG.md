@@ -4,6 +4,7 @@ What changed in each version of Notchvox, the newest first.
 
 ## Unreleased
 
+- A new icon: a folded V, for vox. The old one still drew the M of Murmure.
 - The archive of a release now holds `install.ps1`, which installs Notchvox for your user
   and removes it with `-Uninstall`. `get.ps1`, published next to it, downloads the latest
   release, checks it and installs it.
