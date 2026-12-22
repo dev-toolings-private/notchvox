@@ -2,6 +2,12 @@
 
 What changed in each version of Notchvox, the newest first.
 
+## 0.1.3, 2026-12-22
+
+- The version is written at the foot of the window's side, and in **Settings → General**
+  with whether a newer one is out.
+- **Check now**, next to it, asks GitHub at once instead of waiting for the daily check.
+
 ## 0.1.2, 2026-12-22
 
 - **Update in one click**: when a newer version is out, a blue button appears in the
