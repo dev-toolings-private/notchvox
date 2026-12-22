@@ -1,0 +1,106 @@
+name: Release
+
+# Push a tag `v<version>`: this builds, tests and packages that version, and prepares a
+# draft release with the archive and get.ps1. Nobody sees it until you publish the draft.
+#
+# Signing by SignPath Foundation is off until the project is accepted there. To turn it on,
+# set the repository variable SIGNPATH_ORGANIZATION_ID and the secret SIGNPATH_API_TOKEN.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  # Runs the code of every dependency: no secret here, and nothing it can write to.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      program: ${{ steps.program.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version and its changelog
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          if (-not (Select-String Cargo.toml -Pattern "^version = `"$([regex]::Escape($version))`"$")) {
+            throw "Cargo.toml is not at version $version."
+          }
+          if (-not (Select-String CHANGELOG.md -Pattern "^## $([regex]::Escape($version)),")) {
+            throw "CHANGELOG.md has no section « ## $version, <date> »."
+          }
+      - name: Test
+        run: cargo test --locked
+      - name: Build the release
+        run: cargo build --release --locked
+      - name: Gather the licenses
+        run: ./scripts/licenses.ps1
+      # Alone in its artifact: it is what SignPath receives.
+      - uses: actions/upload-artifact@v4
+        id: program
+        with:
+          name: program
+          path: target/release/notchvox.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: licenses
+          path: target/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write # the draft release
+      actions: read # SignPath reads the artifact and where it was built
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: program
+          path: target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: licenses
+          path: target
+
+      # Waits for someone to approve the request on signpath.io.
+      - name: Sign
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: notchvox
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ needs.build.outputs.program }}
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: target/signed
+      - name: Check the signature
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        run: |
+          $signature = Get-AuthenticodeSignature target/signed/notchvox.exe
+          if ($signature.Status -ne 'Valid') { throw "The signature is not valid: $($signature.Status)." }
+          if (-not $signature.TimeStamperCertificate) { throw 'The signature has no timestamp: it would expire with the certificate.' }
+          if ($signature.SignerCertificate.Subject -notlike '*SignPath Foundation*') { throw "Signed by $($signature.SignerCertificate.Subject)." }
+          Move-Item target/signed/notchvox.exe target/release/notchvox.exe -Force
+
+      - name: Package
+        run: ./scripts/package.ps1
+      - name: Prepare the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $changelog = Get-Content CHANGELOG.md -Raw
+          $section = [regex]::Match($changelog, "(?ms)^## $([regex]::Escape($version)),.*?\r?\n(.*?)(?=^## |\z)")
+          $section.Groups[1].Value.Trim() | Set-Content target/notes.md
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title "Notchvox $version" --notes-file target/notes.md "target/notchvox-$version-windows-x64.zip" scripts/get.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

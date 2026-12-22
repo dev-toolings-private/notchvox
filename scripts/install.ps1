@@ -1,18 +1,25 @@
 # Installs Notchvox for the current user, or removes it with -Uninstall. No administrator
 # rights: everything goes under the user's own folders. `make install` builds the release
-# first, then runs this.
+# first, then runs this. It is also in the published archive, next to the program, and
+# installs that one; a copy stays in the installed folder, to remove Notchvox later.
 #
 # The other parameters are there for the tests: they move every place this script writes.
 param(
     [switch]$Uninstall,
     [switch]$NoStart,
-    [string]$Source = (Join-Path $PSScriptRoot '..\target\release\notchvox.exe'),
+    [string]$Source,
     [string]$Destination = (Join-Path $env:LOCALAPPDATA 'Programs\Notchvox'),
     [string]$StartMenu = [Environment]::GetFolderPath('Programs'),
     [string]$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 )
 
 $ErrorActionPreference = 'Stop'
+# In the archive everything is in one folder; in the repository, the program and its
+# third-party licenses are where the build leaves them.
+$packaged = Test-Path (Join-Path $PSScriptRoot 'notchvox.exe')
+$from = if ($packaged) { $PSScriptRoot } else { Join-Path $PSScriptRoot '..' }
+$built = if ($packaged) { $PSScriptRoot } else { Join-Path $from 'target' }
+if (-not $Source) { $Source = Join-Path $built $(if ($packaged) { 'notchvox.exe' } else { 'release\notchvox.exe' }) }
 $exe = Join-Path $Destination 'notchvox.exe'
 $shortcut = Join-Path $StartMenu 'Notchvox.lnk'
 
@@ -48,15 +55,24 @@ if (-not (Test-Path $Source)) {
     exit 1
 }
 $Source = (Resolve-Path $Source).Path
+if ($Source -ieq $exe) {
+    Write-Host "Notchvox is already installed in $Destination. To remove it, add -Uninstall."
+    exit 0
+}
 
 Stop-Installed
 New-Item -ItemType Directory -Force $Destination | Out-Null
 Copy-Item $Source $exe -Force
 # The licenses go with the program, as they ask. The third-party ones are written by
 # scripts\licenses.ps1, which `make install` runs first.
-foreach ($file in 'LICENSE', 'NOTICE.md', 'target\THIRD-PARTY-LICENSES.txt') {
-    $from = Join-Path $PSScriptRoot "..\$file"
-    if (Test-Path $from) { Copy-Item $from (Join-Path $Destination (Split-Path $file -Leaf)) -Force }
+$beside = @(
+    (Join-Path $from 'LICENSE'),
+    (Join-Path $from 'NOTICE.md'),
+    (Join-Path $built 'THIRD-PARTY-LICENSES.txt'),
+    $PSCommandPath
+)
+foreach ($file in $beside) {
+    if (Test-Path $file) { Copy-Item $file $Destination -Force }
 }
 
 New-Item -ItemType Directory -Force $StartMenu | Out-Null
@@ -76,6 +92,7 @@ if ($startup -and -not $startup.ToLower().Contains($exe.ToLower())) {
 }
 
 Write-Host "Notchvox is installed in $Destination, and in the Start menu."
+Write-Host "To remove it: powershell -ExecutionPolicy Bypass -File `"$(Join-Path $Destination 'install.ps1')`" -Uninstall"
 if (-not $NoStart) {
     Start-Process -FilePath $exe -WorkingDirectory $Destination
     Write-Host 'It is running.'

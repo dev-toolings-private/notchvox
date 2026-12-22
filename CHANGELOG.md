@@ -2,6 +2,12 @@
 
 What changed in each version of Notchvox, the newest first.
 
+## Unreleased
+
+- The archive of a release now holds `install.ps1`, which installs Notchvox for your user
+  and removes it with `-Uninstall`. `get.ps1`, published next to it, downloads the latest
+  release, checks it and installs it.
+
 ## 0.1.0, 2026-12-21
 
 The first release. Notchvox is a small voice bar for Windows: it writes what you say
