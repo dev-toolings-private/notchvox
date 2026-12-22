@@ -8,6 +8,7 @@ Une petite île en haut de l'écran Windows, à la voix :
 
 - **Dicter** : clique là où tu veux écrire (Orca, Claude Code, Slack…), appuie sur **Ctrl + Maj + Espace**, parle, puis réappuie. Le texte nettoyé est collé à cet endroit.
 - **Demander** : appuie sur **Ctrl + Alt + M**, pose ta question, puis réappuie. La réponse arrive dans un petit panneau, sous l'île. Quand ce panneau est devant, Ctrl + Maj + Espace pose aussi une question.
+- **Préparer** : devant ton agent de code, appuie sur **Ctrl + Alt + P** et dis ce que tu veux. Claude Code trouve les fichiers concernés, en lecture seule, et écrit un prompt court que tu relis, corriges et colles.
 
 Un petit son te dit quand le micro écoute : parle à partir de là. **Échap** annule la dictée en cours, et **Alt + Maj + Z** recolle la dernière là où est ton curseur. Elle n'est gardée qu'en mémoire, jusqu'à la fermeture de Notchvox. Le son se coupe dans **Réglages → Barre**.
 
@@ -41,7 +42,15 @@ Dans un terminal, Notchvox regarde d'abord si un agent y tourne (Claude Code, Co
 
 ### Parler à un agent d'Orca
 
-Dans le menu de la barre, **Écrire dans** liste les agents qui tournent dans Orca avec leur projet, sur ce PC et sur tes serveurs reliés. Choisis-en un : tes dictées vont droit à lui, même si tu es dans une autre app. Sur « L'app active », le texte va là où est ton curseur, comme toujours.
+Dans le menu de la barre, **Écrire dans** liste les agents ouverts dans Orca, avec leur projet et leur serveur s'ils ne tournent pas sur ce PC. Choisis-en un : tes dictées s'écrivent directement chez lui, même si tu es dans une autre app. Elles y attendent que tu les envoies, sauf avec l'envoi « Direct ». Sur « L'app active », le texte va là où est ton curseur, comme toujours : c'est ce qu'il faut pour un agent ouvert ailleurs que dans Orca.
+
+### Préparer une tâche
+
+Un agent de code use une bonne part de son contexte à trouver les fichiers avant d'écrire une ligne. Avec **Ctrl + Alt + P**, un autre Claude Code le fait d'abord : il lit le projet de l'agent devant toi, puis écrit le but, les fichiers, les limites que tu as dites, comment vérifier, et ce que tu n'as pas précisé. Corrige le texte dans le panneau, puis clique sur **Coller** : rien n'est envoyé.
+
+Le prompt est en anglais, quelle que soit la langue que tu parles, et écrit pour le modèle qui va le recevoir : Opus, Fable ou Sonnet, Sol, Astra, Terra ou Luna. Chacun a sa mise en forme et ses consignes, tirées du guide de son éditeur ; OpenAI n'en a pas pour Terra et Luna, les leurs suivent donc les tâches qu'il leur conseille. Notchvox propose un modèle Claude pour Claude Code et un modèle GPT pour Codex. Un clic suffit pour en changer, sans nouvelle recherche, et ton choix est retenu. `brief_language = "task"`, dans `config.toml`, garde la langue que tu as parlée.
+
+Notchvox connaît le dossier de Claude Code dans un terminal, et celui des agents d'Orca sur ce PC. Sinon, il te le demande. Il lui faut Claude Code, connecté, et il utilise ton abonnement : environ 12 secondes avec Sonnet sur ce dépôt. `brief_model`, dans `config.toml`, change le modèle qui cherche. La tâche n'est gardée qu'en mémoire.
 
 ### Qui répond aux questions
 
@@ -59,7 +68,19 @@ Pour dicter sans clavier, clique sur « Dicter », ou choisis un bouton de souri
 
 La voix est transcrite puis nettoyée par un fournisseur dont tu as la clé API (Mistral, Groq ou OpenAI), ou par ton propre serveur avec Parakeet et Gemma.
 
-## Démarrer
+## Installer
+
+Télécharge l'archive de la [dernière version](https://github.com/dev-toolings-private/notchvox/releases/latest), décompresse-la, puis lance ceci dans son dossier :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+Notchvox va dans `%LOCALAPPDATA%\Programs\Notchvox`, pour ton compte et sans droits d'administrateur, avec un raccourci dans le menu Démarrer, puis se lance. Fais pareil avec une archive plus récente pour le mettre à jour. Pour l'enlever en gardant tes réglages, lance le `install.ps1` de ce dossier avec `-Uninstall`.
+
+Le programme n'est pas encore signé. Si Windows dit qu'il a protégé ton ordinateur, choisis « Informations complémentaires », puis « Exécuter quand même ».
+
+## Le construire toi-même
 
 ```powershell
 make dev
@@ -134,6 +155,7 @@ Si Windows change la sortie audio au moment où le micro s'ouvre ou se ferme, No
 | Nom de l'app active | le fournisseur | ta machine |
 | Titre de la fenêtre et texte autour du curseur | jamais envoyés | ta machine |
 | Questions (le texte, et le début de la conversation si tu changes d'assistant) | celui qui répond : il peut chercher sur le web, mais ne voit ni tes fichiers ni tes commandes | pareil, ou ta machine si c'est ton serveur qui répond |
+| Tâches préparées | ce que tu as dit, et les fichiers du dossier que Claude Code lit pour ça, partent chez Anthropic. Il n'a pas le web, ne lance aucune commande, et saute les endroits habituels des secrets (`.env`, clés, identifiants) | pareil |
 
 Les conversations sont gardées sur ce PC, dans `%APPDATA%\notchvox\conversations.db` (SQLite, non chiffré). **Réglages → Vie privée** permet de ne plus garder les nouvelles ou de tout effacer ; la corbeille de la liste en efface une. Les dictées ne sont jamais gardées.
 

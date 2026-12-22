@@ -2,8 +2,16 @@
 
 What changed in each version of Notchvox, the newest first.
 
-## Unreleased
+## 0.1.1, 2026-12-22
 
+- **Prepare a task for an agent**: press **Ctrl + Alt + P** and say what you want. Claude
+  Code looks through the project of the agent in front of you, read-only, and writes a
+  short prompt: the goal, the files, the limits you gave, how to check, what is left to
+  say. You read it, correct it and paste it; nothing is sent.
+- That prompt is in English by default, and written for the model that receives it: Opus,
+  Fable, Sonnet, Sol, Astra, Terra or Luna. Another model takes one click.
+- « Write in » says that its agents are those open in Orca, on which server each one runs,
+  and whether your words are sent or wait for you.
 - A new icon: a folded V, for vox. The old one still drew the M of Murmure.
 - The archive of a release now holds `install.ps1`, which installs Notchvox for your user
   and removes it with `-Uninstall`. `get.ps1`, published next to it, downloads the latest
