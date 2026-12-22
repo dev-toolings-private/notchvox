@@ -1,6 +1,6 @@
 [package]
 name = "notchvox"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A small voice bar for Windows: dictate into any app or coding agent, and ask questions out loud"
 license = "MIT"

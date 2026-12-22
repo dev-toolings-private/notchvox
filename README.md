@@ -12,13 +12,16 @@ knows a coding agent from a shell.
 - **Ask**: press **Ctrl + Alt + M**, ask your question, press again. The answer comes in
   a small panel, from the assistant you already use: Claude Code, Codex, Grok or
   OpenCode, with your own account.
+- **Prepare**: in front of your coding agent, press **Ctrl + Alt + P** and say what you
+  want. Claude Code finds the files it is about, read-only, and writes a short prompt
+  that you read, correct and paste.
 
 Notchvox is free software under the MIT license. It has no account, no subscription and
 no telemetry: your voice goes to the speech provider you chose, with your own API key,
 or to your own server.
 
-> **Status: 0.1.0, early.** There is no installer yet: you build it from source. The
-> interface is in English and French.
+> **Status: 0.1.1, early.** The program is not signed yet. The interface is in English and
+> French.
 
 ## What makes it different
 
@@ -30,19 +33,36 @@ or to your own server.
   « → terminal, no Enter » or the app's name. Wrong place? **Esc** cancels.
 - **It writes to an agent you are not looking at.** With Orca,
   « Write in » lists the agents that run there, on this PC and on your paired servers.
-  Pick one: your dictations go straight to it, whatever app is in front.
+  Pick one: your dictations are written there, whatever app is in front, and wait for you
+  to send them. For an agent outside Orca, keep « The active app » and click in its window.
 - **Your assistants, your accounts.** Questions are answered by the command-line tools
   you have installed and signed in to. Notchvox sees no password and no token.
 
 ## Requirements
 
 - Windows 11 (22H2 or later for the glass effect; Windows 10 is not tested).
-- To build: [Rust](https://rustup.rs) (the nightly toolchain is picked by
+- To build it yourself: [Rust](https://rustup.rs) (the nightly toolchain is picked by
   `rust-toolchain.toml`), the MSVC build tools with the Windows SDK, and optionally
   `make`.
 - To dictate: an API key from Mistral, Groq or OpenAI, or your own voice server.
 
-## Start
+## Install
+
+Download the archive of the [latest release](https://github.com/dev-toolings-private/notchvox/releases/latest),
+unzip it, and run this in its folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+This puts Notchvox in `%LOCALAPPDATA%\Programs\Notchvox` for your user, without
+administrator rights, with a shortcut in the Start menu, and starts it. Do the same with a
+newer archive to update. To remove it and keep your settings, run the `install.ps1` of that
+folder with `-Uninstall`.
+
+If Windows says that it protected your PC, choose « More info », then « Run anyway ».
+
+## Build it yourself
 
 ```powershell
 make dev
@@ -91,6 +111,7 @@ then a button, to see yours.
 |---|---|
 | Dictate | Ctrl + Shift + Space |
 | Ask a question | Ctrl + Alt + M |
+| Prepare a task for an agent | Ctrl + Alt + P |
 | Cancel | Esc, while recording |
 | Paste the last dictation again | Alt + Shift + Z |
 | A mouse button that dictates | **Settings → Keyboard and mouse** |
@@ -113,6 +134,24 @@ a click on « Send » in the bar, the word « send » said after a short pause, 
 3. **Your server**, which does not search the web.
 
 Dictation needs none of these assistants: a key or your server is enough.
+
+**Prepare a task.** A coding agent spends a good part of its context finding the files
+before it writes a line. With **Ctrl + Alt + P**, another run of Claude Code does that
+first: it reads the project of the agent in front of you, then writes the goal, the files,
+the limits you gave, how to check, and what you left unsaid. Correct it in the panel, then
+**Paste**: nothing is sent.
+
+The prompt is in English, whatever language you speak, and written for the model that will
+receive it: Opus, Fable or Sonnet, Sol, Astra, Terra or Luna. Each has its own layout and
+instructions, taken from its maker's guide; OpenAI has none for Terra and Luna, so theirs
+follow the tasks it recommends them for. Notchvox proposes a Claude model for Claude Code
+and a GPT model for Codex. Change it with a click: no new search is needed, and your choice
+is remembered. `brief_language = "task"` in `config.toml` keeps the language you spoke.
+
+Notchvox knows the folder of Claude Code in a terminal and of the agents of Orca on this
+PC; otherwise it asks you. It needs Claude Code, signed in, and uses your plan: about 12
+seconds with Sonnet on this repository. `brief_model` in `config.toml` changes the model
+that searches. The task is kept in memory only.
 
 **The conversation panel.** Click the bubble of the bar, or Notchvox's icon by the clock.
 It keeps your questions and their answers, finds a word in all of them, draws a diagram
@@ -144,6 +183,7 @@ it is plugged in.
 | Name of the focused app | the provider | your machine |
 | Window title and text around the caret | never sent | your machine |
 | Questions | whoever answers: it may search the web, but sees neither your files nor your commands | the same, or your machine when your server answers |
+| Prepared tasks | what you said, and the files of the folder that Claude Code reads for it, go to Anthropic. It has no web, runs no command, and skips the usual places of secrets (`.env`, keys, credentials) | the same |
 
 Conversations are kept on this PC, in `%APPDATA%\notchvox\conversations.db` (SQLite, not
 encrypted). **Settings → Privacy** stops keeping new ones or erases them all. Dictations
