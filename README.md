@@ -7,6 +7,12 @@ English · [Français](README.fr.md)
 A small voice bar for Windows. It writes what you say into the app you are in, and it
 knows a coding agent from a shell.
 
+To install it, in PowerShell on Windows 11:
+
+```powershell
+irm https://github.com/dev-toolings-private/notchvox/releases/latest/download/get.ps1 | iex
+```
+
 - **Dictate**: click where you want to write (Claude Code, Orca, Slack…), press
   **Ctrl + Shift + Space**, speak, press again. The tidied text is pasted there.
 - **Ask**: press **Ctrl + Alt + M**, ask your question, press again. The answer comes in
@@ -20,7 +26,7 @@ Notchvox is free software under the MIT license. It has no account, no subscript
 no telemetry: your voice goes to the speech provider you chose, with your own API key,
 or to your own server.
 
-> **Status: 0.1.1, early.** The program is not signed yet. The interface is in English and
+> **Status: early.** The program is not signed yet. The interface is in English and
 > French.
 
 ## What makes it different
@@ -48,19 +54,23 @@ or to your own server.
 
 ## Install
 
-Download the archive of the [latest release](https://github.com/dev-toolings-private/notchvox/releases/latest),
-unzip it, and run this in its folder:
-
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://github.com/dev-toolings-private/notchvox/releases/latest/download/get.ps1 | iex
 ```
 
-This puts Notchvox in `%LOCALAPPDATA%\Programs\Notchvox` for your user, without
-administrator rights, with a shortcut in the Start menu, and starts it. Do the same with a
-newer archive to update. To remove it and keep your settings, run the `install.ps1` of that
-folder with `-Uninstall`.
+This downloads the [latest release](https://github.com/dev-toolings-private/notchvox/releases/latest),
+checks its SHA-256 and puts Notchvox in `%LOCALAPPDATA%\Programs\Notchvox` for your user,
+without administrator rights, with a shortcut in the Start menu. Then it starts it. Run it
+again to update.
 
-If Windows says that it protected your PC, choose « More info », then « Run anyway ».
+To remove it and keep your settings:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Notchvox\install.ps1" -Uninstall
+```
+
+You may also download the archive yourself, unzip it, and run the `install.ps1` inside. If
+Windows says that it protected your PC, choose « More info », then « Run anyway ».
 
 ## Build it yourself
 
