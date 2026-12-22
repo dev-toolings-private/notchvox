@@ -4,6 +4,12 @@
 
 [English](README.md) · Français
 
+Pour l'installer, dans PowerShell sous Windows 11 :
+
+```powershell
+irm https://github.com/dev-toolings-private/notchvox/releases/latest/download/get.ps1 | iex
+```
+
 Une petite île en haut de l'écran Windows, à la voix :
 
 - **Dicter** : clique là où tu veux écrire (Orca, Claude Code, Slack…), appuie sur **Ctrl + Maj + Espace**, parle, puis réappuie. Le texte nettoyé est collé à cet endroit.
@@ -70,15 +76,19 @@ La voix est transcrite puis nettoyée par un fournisseur dont tu as la clé API 
 
 ## Installer
 
-Télécharge l'archive de la [dernière version](https://github.com/dev-toolings-private/notchvox/releases/latest), décompresse-la, puis lance ceci dans son dossier :
-
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+irm https://github.com/dev-toolings-private/notchvox/releases/latest/download/get.ps1 | iex
 ```
 
-Notchvox va dans `%LOCALAPPDATA%\Programs\Notchvox`, pour ton compte et sans droits d'administrateur, avec un raccourci dans le menu Démarrer, puis se lance. Fais pareil avec une archive plus récente pour le mettre à jour. Pour l'enlever en gardant tes réglages, lance le `install.ps1` de ce dossier avec `-Uninstall`.
+Cette commande télécharge la [dernière version](https://github.com/dev-toolings-private/notchvox/releases/latest), contrôle son SHA-256 et met Notchvox dans `%LOCALAPPDATA%\Programs\Notchvox`, pour ton compte et sans droits d'administrateur, avec un raccourci dans le menu Démarrer. Puis elle le lance. Relance-la pour le mettre à jour.
 
-Le programme n'est pas encore signé. Si Windows dit qu'il a protégé ton ordinateur, choisis « Informations complémentaires », puis « Exécuter quand même ».
+Pour l'enlever en gardant tes réglages :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\Notchvox\install.ps1" -Uninstall
+```
+
+Tu peux aussi télécharger l'archive toi-même, la décompresser et lancer le `install.ps1` qu'elle contient. Le programme n'est pas encore signé. Si Windows dit qu'il a protégé ton ordinateur, choisis « Informations complémentaires », puis « Exécuter quand même ».
 
 ## Le construire toi-même
 
