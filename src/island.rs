@@ -34,6 +34,7 @@ use crate::places;
 use crate::speech::{self, Speech};
 use crate::t;
 use crate::tray::{Tray, Wish};
+use crate::update;
 use crate::voice::{self, Mode, Voice};
 use crate::win::{Edge, Hwnd};
 use crate::window::{self, Control, Page};
@@ -65,6 +66,11 @@ pub mod color {
     pub const FOREGROUND: u32 = 0xe9e9ef;
     pub const ACCENT: u32 = 0x169ad8;
     pub const WARNING: u32 = 0xe9b35f;
+    /// Apple's blue, only for an update. White text is readable on the first one.
+    pub const UPDATE: u32 = 0x0071e3;
+    pub const UPDATE_OVER: u32 = 0x0077ed;
+    /// On the dark bar.
+    pub const UPDATE_DOT: u32 = 0x0a84ff;
     /// Around the island, so that it shows on a black screen (RGBA).
     pub const RIM: u32 = 0xffffff17;
     /// The pill at the bottom of the screen (RGBA).
@@ -163,6 +169,7 @@ impl HoverMotion {
 const ICON_ASK: &str = "icons/message-circle.svg";
 const ICON_BACK: &str = "icons/chevron-left.svg";
 const ICON_MORE: &str = "icons/chevron-right.svg";
+const ICON_UPDATE: &str = "icons/cloud-download.svg";
 const ICON_SETTINGS: &str = "icons/settings-2.svg";
 const ICON_EDIT: &str = "icons/pencil.svg";
 const ICON_SHOW: &str = "icons/eye.svg";
@@ -531,6 +538,8 @@ pub struct Island {
     /// Where the dictation will land, told while the user speaks. Found on another
     /// thread: a terminal takes a moment to read.
     going: Arc<Mutex<Option<String>>>,
+    /// The update, as it was last drawn.
+    update: update::State,
 }
 
 impl Island {
@@ -658,7 +667,11 @@ impl Island {
             last_written: None,
             pinged: false,
             going: Arc::default(),
+            update: update::State::Nothing,
         };
+        if let Some(outcome) = update::just_done() {
+            island.notice.get_or_insert(Notice::text(outcome));
+        }
         island.apply_demo();
         island.look_for_assistants(cx);
         if orca::installed() {
@@ -666,6 +679,10 @@ impl Island {
         }
         match std::env::var("NOTCHVOX_DEMO").as_deref() {
             Ok("window" | "window-wide" | "window-privacy") => island.open_window(Page::Settings, None, cx),
+            Ok("window-assistant") => island.open_window(Page::Settings, None, cx),
+            Ok(demo) if demo.starts_with("update") && !matches!(demo, "update-bar" | "update-menu") => {
+                island.open_window(Page::Talk, None, cx);
+            }
             Ok("welcome") => island.open_window(Page::Welcome, None, cx),
             // A real search in the folder it is started from, as if the task had just been said.
             Ok("brief-real") => {
@@ -812,6 +829,16 @@ impl Island {
                 self.brief = Some(brief);
             }
             "silence" => self.notice = Some(Notice::text("Je n'ai rien entendu.")),
+            "update" | "update-wide" | "update-bar" => update::pretend(update::State::Found),
+            "update-menu" => {
+                update::pretend(update::State::Found);
+                self.settings = Some(Settings::read());
+                self.hovered = true;
+                self.linger_ticks = u8::MAX;
+            }
+            "update-loading" | "update-loading-wide" => update::pretend(update::State::Loading(42)),
+            "update-ready-wide" => update::pretend(update::State::Ready),
+            "update-failed-wide" => update::pretend(update::State::Failed(t!("update.unreachable").into())),
             // To check that a crash leaves its trace in `crash.log`.
             "crash" => panic!("asked for with NOTCHVOX_DEMO=crash"),
             _ => {}
@@ -837,6 +864,7 @@ impl Island {
             self.behind = Some(front);
             self.writes_in = front.app_name().map(|name| (front, name)).or(self.writes_in.take());
         }
+        self.follow_update(cx);
         // The window was closed while it listened.
         if self.to_window && !self.demo && self.control.as_ref().is_none_or(|(_, control)| control.upgrade().is_none())
         {
@@ -1028,6 +1056,76 @@ impl Island {
             window.refresh();
             cx.notify();
         }
+    }
+
+    /// Looks for a newer version, shows it, and gives way to it once it is there.
+    fn follow_update(&mut self, cx: &mut Context<Self>) {
+        if !self.demo && self.voice.config().updates {
+            update::look_sometimes();
+        }
+        let now = update::state();
+        if now == self.update {
+            return if now == update::State::Ready && !self.demo && !self.is_busy(cx) { self.restart_updated(cx) };
+        }
+        if let update::State::Failed(error) = &now
+            && !self.demo
+        {
+            self.notice = Some(Notice::text(t!("update.failed", error = error)));
+        }
+        self.update = now;
+        cx.notify();
+    }
+
+    /// Something would be cut short, or lost, if Notchvox stopped now.
+    fn is_busy(&self, cx: &App) -> bool {
+        let window = self.control.as_ref().and_then(|(_, control)| control.upgrade());
+        self.phase != Phase::Idle
+            || self.preparing.is_some()
+            // A prepared prompt is not kept.
+            || self.brief.is_some()
+            || history::is_waiting()
+            || window.is_some_and(|window| window.read(cx).is_writing(cx))
+    }
+
+    fn restart_updated(&mut self, cx: &mut Context<Self>) {
+        if update::install() {
+            // First: Windows would keep showing the icon of a program that is gone.
+            self.tray = None;
+            cx.quit();
+        }
+    }
+
+    /// The blue button: downloads, or starts again without waiting any longer.
+    pub fn update_now(&mut self, cx: &mut Context<Self>) {
+        match update::state() {
+            _ if self.demo => {}
+            update::State::Ready => self.restart_updated(cx),
+            _ => update::start(),
+        }
+        cx.notify();
+    }
+
+    /// What the blue button says. `None` when there is nothing to install.
+    pub fn update_label() -> Option<String> {
+        match update::state() {
+            update::State::Nothing => None,
+            update::State::Found => Some(t!("update.now").into()),
+            update::State::Loading(percent) => Some(t!("update.loading", percent = percent)),
+            update::State::Ready => Some(t!("update.restart").into()),
+            update::State::Failed(_) => Some(t!("update.retry").into()),
+        }
+    }
+
+    pub fn set_updates(&mut self, on: bool) {
+        self.voice.edit(|config| config.updates = on);
+        self.remember("updates", on);
+        update::forget();
+    }
+
+    /// A key was added for the answers: who transcribes stays as it was chosen.
+    pub fn read_keys_again(&mut self) {
+        let provider = self.voice.config().provider.clone();
+        self.voice.choose(&provider);
     }
 
     /// Hold the shortcut while speaking, or tap it to start and tap it again to
@@ -2474,7 +2572,10 @@ impl Island {
         let Some(settings) = &self.settings else { return 0.0 };
         match settings.menu {
             _ if settings.entering.is_some() => MENU_PAD + MENU_ROW_H + 50.0,
-            Menu::Home => 2.0 * MENU_PAD + (5.0 + f32::from(u8::from(orca::installed()))) * MENU_ROW_H + 9.0,
+            Menu::Home => {
+                let more = u8::from(orca::installed()) + u8::from(self.update != update::State::Nothing);
+                2.0 * MENU_PAD + (5.0 + f32::from(more)) * MENU_ROW_H + 9.0
+            }
             _ => {
                 let choices = self.menu_choices(settings).len();
                 let group = if settings.menu == Menu::Target && choices > 1 { MENU_GROUP_H } else { 0.0 };
@@ -2502,6 +2603,7 @@ impl Island {
             let answers = asking.who.map_or(t!("menu.nobody").into(), |at| ASSISTANTS[at].name());
             let target = self.target.as_ref().map_or(t!("send.focused_app").into(), Agent::label);
             return menu
+                .children(self.menu_update(cx))
                 .children(orca::installed().then(|| self.menu_line(t!("send.where"), target, false, Menu::Target, cx)))
                 .child(self.menu_line(t!("menu.microphone"), microphone, none, Menu::Microphone, cx))
                 .child(self.menu_line(t!("bar.transcribing"), voice, false, Menu::Voice, cx))
@@ -2598,6 +2700,21 @@ impl Island {
             )
             .child(svg().path(ICON_MORE).flex_none().size(px(13.)).text_color(rgb(color::MUTED_FG)))
             .on_click(cx.listener(move |this, _, _, cx| this.show_menu(menu, cx)))
+    }
+
+    /// The newer version, first and in blue.
+    fn menu_update(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.update == update::State::Nothing {
+            return None;
+        }
+        let label = Self::update_label()?;
+        let row = Self::menu_row("update")
+            .text_color(rgb(color::UPDATE_DOT))
+            .font_weight(FontWeight::MEDIUM)
+            .child(svg().path(ICON_UPDATE).flex_none().size(px(15.)).text_color(rgb(color::UPDATE_DOT)))
+            .child(div().flex_1().child(label))
+            .child(div().text_color(rgb(color::MUTED_FG)).child(update::version()));
+        Some(row.on_click(cx.listener(|this, _, _, cx| this.update_now(cx))))
     }
 
     /// The name of the list, which is also the way back.
@@ -2827,6 +2944,10 @@ impl Island {
                 ),
             );
         }
+        if mark > 0.0 && self.update != update::State::Nothing {
+            let dot = div().absolute().inset_0().pr(px(10.)).flex().items_center().justify_end().opacity(mark);
+            shell = shell.child(dot.child(Self::update_dot()));
+        }
         // What does not fit yet is cut here: the flares are outside.
         let parts = div()
             .size_full()
@@ -2853,6 +2974,7 @@ impl Island {
             let open = part == Part::Settings && self.settings.is_some();
             div()
                 .id(id)
+                .relative()
                 .size(px(size))
                 .flex_none()
                 .flex()
@@ -2860,6 +2982,10 @@ impl Island {
                 .justify_center()
                 .rounded_full()
                 .opacity(sides)
+                .children(
+                    (part == Part::Settings && self.update != update::State::Nothing)
+                        .then(|| Self::update_dot().absolute().top(px(7.)).right(px(7.))),
+                )
                 .cursor_pointer()
                 .when(open, |s| s.bg(rgba(color::SECONDARY)))
                 .hover(|s| s.bg(rgba(color::SECONDARY)))
@@ -2920,6 +3046,10 @@ impl Island {
             .on_hover(cx.listener(|this, over: &bool, _, cx| this.point(Part::Dictate, *over, cx)))
             .on_click(cx.listener(|this, _, _, cx| this.dictate(cx)));
         vec![ask.into_any_element(), dictate.into_any_element(), settings.into_any_element()]
+    }
+
+    fn update_dot() -> Div {
+        div().flex_none().size(px(5.)).rounded_full().bg(rgb(color::UPDATE_DOT))
     }
 
     fn point(&mut self, part: Part, over: bool, cx: &mut Context<Self>) {

@@ -29,6 +29,7 @@ mod speech;
 mod startup;
 mod tools;
 mod tray;
+mod update;
 mod viewer;
 mod voice;
 mod win;

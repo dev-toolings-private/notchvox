@@ -62,6 +62,8 @@ pub struct Config {
     /// Keep the conversations with the assistants on this PC. Else they are gone when
     /// Notchvox quits.
     pub keep_conversations: bool,
+    /// Ask GitHub once a day whether a newer version is out.
+    pub updates: bool,
     /// Wait between writing the clipboard and Ctrl+V: Chromium reads it late.
     pub paste_delay_ms: u64,
     /// Wait between Ctrl+V and giving the previous clipboard back. Electron apps
@@ -102,6 +104,7 @@ impl Default for Config {
             brief_language: "en".into(),
             web: true,
             keep_conversations: true,
+            updates: true,
             paste_delay_ms: 40,
             clipboard_restore_ms: 500,
             context_app: true,
@@ -139,8 +142,8 @@ impl Config {
         let (mut config, problem) = match Self::read(&path) {
             Ok(config) => (config, None),
             Err(err) => (
-                // A broken file may be the one that turned the context off.
-                Self { context_app: false, context_text: false, ..Self::default() },
+                // A broken file may be the one that turned these off.
+                Self { context_app: false, context_text: false, updates: false, ..Self::default() },
                 Some(t!("config.ignored", error = err)),
             ),
         };

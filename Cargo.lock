@@ -4848,7 +4848,7 @@ dependencies = [
 
 [[package]]
 name = "notchvox"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4859,6 +4859,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "toml 1.2.3+spec-1.1.0",
  "tray-icon",
  "tungstenite",

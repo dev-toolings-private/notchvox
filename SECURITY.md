@@ -39,8 +39,15 @@ Only the latest version is fixed.
   date, the place in the code, the panic's message and the call stack. The message may
   quote what the program was handling, so « Copy the diagnostic » only takes the date and
   the place.
-- **No telemetry**, no update check: Notchvox calls nothing but the provider or server
-  you set. Without either, the voice of a question goes through Windows' own online
+- **Updates**: once a day the installed Notchvox asks GitHub for the number of the latest
+  release. The request says nothing about you or your version; GitHub sees your IP
+  address, as for any visit. **Settings → Privacy** turns it off. Nothing is downloaded
+  before you click. The archive then comes over HTTPS from this repository alone, and is
+  refused if its SHA-256 is not the one GitHub gives. That tells a damaged file, not a
+  stolen GitHub account: releases are not signed yet.
+- **No telemetry**: apart from that, Notchvox calls nothing but the provider or server
+  you set. Windows itself opens a connection to Microsoft's settings service
+  (`settings.data.microsoft.com`) from inside the program when it starts. Without either, the voice of a question goes through Windows' own online
   speech recognition.
 
 See « What leaves the machine » in the [README](README.md) for the full table.

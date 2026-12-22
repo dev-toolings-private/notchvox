@@ -80,7 +80,9 @@ La voix est transcrite puis nettoyée par un fournisseur dont tu as la clé API 
 irm https://github.com/dev-toolings-private/notchvox/releases/latest/download/get.ps1 | iex
 ```
 
-Cette commande télécharge la [dernière version](https://github.com/dev-toolings-private/notchvox/releases/latest), contrôle son SHA-256 et met Notchvox dans `%LOCALAPPDATA%\Programs\Notchvox`, pour ton compte et sans droits d'administrateur, avec un raccourci dans le menu Démarrer. Puis elle le lance. Relance-la pour le mettre à jour.
+Cette commande télécharge la [dernière version](https://github.com/dev-toolings-private/notchvox/releases/latest), contrôle son SHA-256 et met Notchvox dans `%LOCALAPPDATA%\Programs\Notchvox`, pour ton compte et sans droits d'administrateur, avec un raccourci dans le menu Démarrer. Puis elle le lance.
+
+Quand une version plus récente sort, un bouton bleu **Mettre à jour** apparaît dans la fenêtre, et un point bleu sur la barre : un clic la télécharge, la contrôle et relance Notchvox. La 0.1.1 et les versions d'avant n'ont pas ce bouton : relance la commande ci-dessus.
 
 Pour l'enlever en gardant tes réglages :
 
@@ -166,6 +168,8 @@ Si Windows change la sortie audio au moment où le micro s'ouvre ou se ferme, No
 | Titre de la fenêtre et texte autour du curseur | jamais envoyés | ta machine |
 | Questions (le texte, et le début de la conversation si tu changes d'assistant) | celui qui répond : il peut chercher sur le web, mais ne voit ni tes fichiers ni tes commandes | pareil, ou ta machine si c'est ton serveur qui répond |
 | Tâches préparées | ce que tu as dit, et les fichiers du dossier que Claude Code lit pour ça, partent chez Anthropic. Il n'a pas le web, ne lance aucune commande, et saute les endroits habituels des secrets (`.env`, clés, identifiants) | pareil |
+
+Notchvox, une fois installé, demande aussi à GitHub une fois par jour si une version plus récente est sortie. Cette demande ne dit rien de toi ; **Réglages → Vie privée** permet de la couper.
 
 Les conversations sont gardées sur ce PC, dans `%APPDATA%\notchvox\conversations.db` (SQLite, non chiffré). **Réglages → Vie privée** permet de ne plus garder les nouvelles ou de tout effacer ; la corbeille de la liste en efface une. Les dictées ne sont jamais gardées.
 
