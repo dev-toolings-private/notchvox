@@ -98,7 +98,7 @@ Limits: only the focused field is read, not the messages above a chat box. An ap
 - What was dictated is shown on the Diagnostic page and kept in memory only. `journal::note` messages must never contain it: they go to the terminal and into « Copier le diagnostic ».
 - The bar works on its own window through `Island::in_own_window`, never `update_in`: GPUI attaches an entity to the last window that drew it, and closing the ordinary window used to stop the bar for good.
 - The ordinary window's look follows [Monocode](https://github.com/hardbeat920/monocode)'s native app (MIT), without its code: the desktop blurred by Windows under a dark tint, one ink at several strengths (`ink` in `window.rs`), no system title bar, groups split by hairlines.
-- `build.rs` puts `assets/notchvox.ico` into the executable, as icon 1: windows and the icon by the clock both use it. `assets/logo.svg` is the drawing.
+- `build.rs` puts `assets/notchvox.ico` into the executable, as icon 1: windows and the icon by the clock both use it. `assets/logo.svg` is the drawing; at 16, 20 and 24 px the icon has a larger V and a lighter grey, so that it reads by the clock.
 - Web pages can carry orders for whoever reads them, so an assistant gets the web and nothing else. Claude Code and Grok get a list of allowed tools. Codex gets its command tool turned off and a read-only sandbox; a version without that switch is refused. OpenCode gets an agent of our own whose rules deny everything else, and `acp.rs` refuses every permission.
 - Grok speaks ACP too, but its tools can only be taken away on its command line. Codex has no ACP of its own.
 - Each assistant keeps its own conversation. When another one takes over, it is told the last ten exchanges.
