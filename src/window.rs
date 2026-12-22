@@ -806,6 +806,7 @@ impl Control {
                 .children(parts)
                 .child(div().flex_1())
                 .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic))
+                .child(Self::version())
                 .children(self.update_button(false, cx));
         }
         // The last one, while Notchvox runs.
@@ -818,7 +819,33 @@ impl Control {
             .child(div().h(px(8.)).flex_none())
             .child(item(t!("bar.settings"), "icons/settings-2.svg", Page::Settings))
             .child(item(t!("window.diagnostic"), "icons/activity.svg", Page::Diagnostic))
+            .child(Self::version())
             .children(self.update_button(false, cx))
+    }
+
+    /// Of this program, at the foot of the side.
+    fn version() -> Div {
+        Self::quiet(t!("update.version", version = update::MINE)).flex_none().px(px(10.)).pt(px(6.))
+    }
+
+    /// The version, whether a newer one is out, and the way to know right now.
+    fn version_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let look = cx.listener(|_, _: &ClickEvent, _, cx| {
+            update::look_now();
+            cx.notify();
+        });
+        let look = || Self::button("look", t!("update.look_now"), false, look).into_any_element();
+        let button = self.update_button(true, cx).or_else(|| update::is_installed().then(look));
+        Self::line()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(format!("Notchvox {}", update::MINE)))
+                    .child(Self::quiet(update::says())),
+            )
+            .children(button)
+            .into_any_element()
     }
 
     /// There only when a newer version is: at the foot of the side, or in the title bar
@@ -1355,6 +1382,7 @@ impl Control {
             Part::General => page
                 .child(Self::group(t!("place.group"), vec![bar, sound]))
                 .child(Self::group(t!("startup.group"), vec![start]))
+                .child(Self::group(t!("update.group"), vec![self.version_row(cx)]))
                 .child(Self::group(t!("window.language"), vec![languages])),
             Part::Voice => page
                 .child(Self::group(t!("bar.transcribing"), providers))

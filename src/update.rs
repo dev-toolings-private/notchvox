@@ -21,7 +21,8 @@ use crate::{journal, t};
 const LATEST: &str = "https://api.github.com/repos/dev-toolings-private/notchvox/releases/latest";
 /// Nothing is ever downloaded from elsewhere.
 const FILES: &str = "https://github.com/dev-toolings-private/notchvox/releases/download/";
-const MINE: &str = env!("CARGO_PKG_VERSION");
+/// Of this program.
+pub const MINE: &str = env!("CARGO_PKG_VERSION");
 
 const EVERY: Duration = Duration::from_secs(24 * 3600);
 /// After a look that failed: no network yet, often.
@@ -66,6 +67,8 @@ struct Memory {
     /// `None`: now.
     next: Option<Instant>,
     looking: bool,
+    /// When GitHub was last asked, and whether it answered.
+    looked: Option<(String, bool)>,
     /// Changes when the user no longer wants to look: a late answer is dropped.
     wanted: u32,
 }
@@ -76,6 +79,7 @@ static MEMORY: Mutex<Memory> = Mutex::new(Memory {
     unpacked: None,
     next: None,
     looking: false,
+    looked: None,
     wanted: 0,
 });
 
@@ -92,6 +96,29 @@ pub fn version() -> String {
     with(|memory| memory.release.as_ref().map(|release| release.version.clone()).unwrap_or_default())
 }
 
+/// What is known, in a sentence, next to the version of this program.
+pub fn says() -> String {
+    let (state, version) = (state(), version());
+    let (looking, looked) = with(|memory| (memory.looking, memory.looked.clone()));
+    match state {
+        State::Found | State::Loading(_) | State::Ready => t!("update.available", version = version),
+        State::Failed(error) => t!("update.failed", error = error),
+        State::Nothing if looking => t!("update.looking").into(),
+        State::Nothing => match looked {
+            Some((when, true)) => t!("update.up_to_date", when = when),
+            Some((when, false)) => t!("update.no_answer", when = when),
+            None if is_installed() => t!("update.never").into(),
+            None => t!("update.from_sources").into(),
+        },
+    }
+}
+
+/// The user asks: even when the search is turned off, and whenever the last one was.
+pub fn look_now() {
+    with(|memory| memory.next = None);
+    look_sometimes();
+}
+
 /// Looks for a newer version when it is time to. Cheap otherwise: called all the time.
 pub fn look_sometimes() {
     let wanted = with(|memory| {
@@ -104,14 +131,16 @@ pub fn look_sometimes() {
     });
     let Some(wanted) = wanted else { return };
     if installed_in().is_none() {
-        // Built from the sources: it is not ours to replace. `looking` stays, so does this.
-        return;
+        // Built from the sources: it is not ours to replace.
+        return with(|memory| (memory.looking, memory.next) = (false, Some(Instant::now() + EVERY)));
     }
     std::thread::spawn(move || {
         let found = look();
         with(|memory| {
             memory.looking = false;
             memory.next = Some(Instant::now() + if found.is_ok() { EVERY } else { AGAIN });
+            let now = journal::now();
+            memory.looked = Some((now.rsplit_once(':').map_or(now.clone(), |(when, _)| when.into()), found.is_ok()));
             // A click may have come first: that release is being downloaded.
             if memory.wanted != wanted || !matches!(memory.state, State::Nothing | State::Found) {
                 return;
@@ -186,6 +215,11 @@ fn outcome(wanted: &str, mine: &str) -> String {
 pub fn pretend(state: State) {
     let release = Release { version: "0.2.0".into(), url: String::new(), sha256: String::new(), size: 0 };
     with(|memory| (memory.state, memory.release) = (state, Some(release)));
+}
+
+/// `install.ps1` put it there: it can be updated.
+pub fn is_installed() -> bool {
+    installed_in().is_some()
 }
 
 /// The folder of this program, when `install.ps1` put it there: it leaves itself beside.

@@ -41,7 +41,8 @@ Only the latest version is fixed.
   the place.
 - **Updates**: once a day the installed Notchvox asks GitHub for the number of the latest
   release. The request says nothing about you or your version; GitHub sees your IP
-  address, as for any visit. **Settings → Privacy** turns it off. Nothing is downloaded
+  address, as for any visit. **Settings → Privacy** turns it off; « Check now »
+  in **Settings → General** still asks when you click. Nothing is downloaded
   before you click. The archive then comes over HTTPS from this repository alone, and is
   refused if its SHA-256 is not the one GitHub gives. That tells a damaged file, not a
   stolen GitHub account: releases are not signed yet.
