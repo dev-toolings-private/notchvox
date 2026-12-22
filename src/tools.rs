@@ -230,19 +230,23 @@ impl Tool {
         if status["loggedIn"] == false {
             return Ok(vec![]);
         }
-        let all: Vec<String> = EFFORTS.iter().map(|e| e.id.to_string()).collect();
-        // Fable has it too, but the documentation does not say that it can be asked for
-        // without a terminal (code.claude.com/docs/en/fast-mode, read on 2026-12-19).
-        let speeds = |id: &str| if id == "claude-opus-5-5" { vec!["fast"] } else { vec![] };
-        let model = |(id, name, says)| Model { speeds: speeds(id), ..Model::new(id, name, says, &all) };
-        Ok([
-            ("claude-fable-5-2", "Claude Fable 5.2", t!("model.ablest")),
-            ("claude-opus-5-5", "Claude Opus 5.5", t!("model.able")),
-            ("claude-sonnet-5-5", "Claude Sonnet 5.5", t!("model.balanced")),
-            ("claude-haiku-5-5", "Claude Haiku 5.5", t!("model.fastest")),
-        ]
-        .map(model)
-        .to_vec())
+        // Too old or silent, it leaves the list we know: the question will tell why.
+        let offered = self.claude_offers().map(|offers| claude_models(&offers)).unwrap_or_default();
+        Ok(if offered.is_empty() { claude_known() } else { offered })
+    }
+
+    /// What it tells the apps built on it, before any question: free, and in a second.
+    fn claude_offers(self) -> anyhow::Result<Value> {
+        let mut command = self.command()?;
+        command
+            .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+            .args(["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands"])
+            .arg("--no-session-persistence");
+        let hello = json!({ "type": "control_request", "request_id": "look", "request": { "subtype": "initialize" } });
+        let output = run(command, &format!("{hello}\n"), LOOK)?;
+        let mut events = output.out.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
+        let answer = events.find(|event| event["type"] == "control_response").context("control_response")?;
+        Ok(answer["response"]["response"]["models"].clone())
     }
 
     fn ask_claude(self, request: &Request) -> anyhow::Result<Answer> {
@@ -450,6 +454,60 @@ impl Tool {
     }
 }
 
+/// What its own list says, the versions replaced by a newer one last.
+fn claude_models(offers: &Value) -> Vec<Model> {
+    let mut models: Vec<Model> = Vec::new();
+    // « default » is another name for one of the others.
+    for offer in offers.as_array().into_iter().flatten().filter(|offer| offer["value"] != "default") {
+        // « opus » moves to the next version by itself: the settings keep the exact one.
+        let Some(id) = offer["resolvedModel"].as_str().or(offer["value"].as_str()) else { continue };
+        if models.iter().any(|m| m.id == id) {
+            continue;
+        }
+        let name = format!("Claude {}", offer["displayName"].as_str().unwrap_or(id));
+        let levels = offer["supportedEffortLevels"].as_array().into_iter().flatten();
+        let efforts: Vec<String> = levels.filter_map(|level| level.as_str().map(String::from)).collect();
+        models.push(claude_model(id, &name, &efforts));
+    }
+    let names: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
+    for model in &mut models {
+        if is_replaced(&model.name, names.iter().map(String::as_str)) {
+            model.group = OLDER.into();
+        }
+    }
+    models.sort_by_key(|m| m.group == OLDER);
+    models
+}
+
+/// For a Claude Code that does not tell.
+fn claude_known() -> Vec<Model> {
+    let all = EFFORTS.map(|e| e.id.to_string());
+    [
+        ("claude-fable-5-2", "Claude Fable 5.2"),
+        ("claude-opus-5-5", "Claude Opus 5.5"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ]
+    .map(|(id, name)| claude_model(id, name, &all))
+    .to_vec()
+}
+
+fn claude_model(id: &str, name: &str, efforts: &[String]) -> Model {
+    // Others have it too, but the documentation does not say that it can be asked for
+    // without a terminal (code.claude.com/docs/en/fast-mode, read on 2026-12-19).
+    let speeds = if id == "claude-opus-5-5" { vec!["fast"] } else { vec![] };
+    let says = [
+        ("Fable", t!("model.ablest")),
+        ("Opus", t!("model.able")),
+        ("Sonnet", t!("model.balanced")),
+        ("Haiku", t!("model.fastest")),
+    ]
+    .into_iter()
+    .find_map(|(family, says)| name.contains(family).then_some(says))
+    .unwrap_or_default();
+    Model { speeds, ..Model::new(id, name, says, efforts) }
+}
+
 const OPENCODE_AGENT: &str = "notchvox";
 
 /// Not a provider: see `agent::group_name`.
@@ -466,10 +524,7 @@ fn opencode_models(offers: &[(String, String)], current: Option<&str>) -> Vec<Mo
     };
     let all: Vec<_> = offers.iter().map(|(id, name)| (id, split(name))).collect();
     let replaced = |provider: &str, name: &str| {
-        let Some((family, version)) = version_of(name) else { return false };
-        all.iter().any(|(_, (its, other))| {
-            its == provider && version_of(other).is_some_and(|(f, newer)| f == family && newer > version)
-        })
+        is_replaced(name, all.iter().filter(|(_, (its, _))| its == provider).map(|(_, (_, other))| other.as_str()))
     };
     let mut models: Vec<Model> = all
         .iter()
@@ -495,6 +550,12 @@ fn opencode_models(offers: &[(String, String)], current: Option<&str>) -> Vec<Mo
     };
     models.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.group.cmp(&b.group)).then(b.starts.cmp(&a.starts)));
     models
+}
+
+/// Is there a newer version of it among `others`?
+fn is_replaced<'a>(name: &str, mut others: impl Iterator<Item = &'a str>) -> bool {
+    let Some((family, version)) = version_of(name) else { return false };
+    others.any(|other| version_of(other).is_some_and(|(f, newer)| f == family && newer > version))
 }
 
 /// « Claude Opus 4.8 » is version 4.8 of « Claude Opus ».
@@ -724,6 +785,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_lists_all_that_it_offers() {
+        let offers = json!([
+            { "value": "default", "resolvedModel": "claude-opus-9-5", "displayName": "Default (recommended)" },
+            { "value": "claude-opus-9", "resolvedModel": "claude-opus-9", "displayName": "Opus 9",
+              "supportedEffortLevels": ["low", "max"] },
+            { "value": "opus", "resolvedModel": "claude-opus-9-5", "displayName": "Opus 9.5",
+              "supportedEffortLevels": ["low", "high", "future"] },
+            { "value": "claude-opus-9-5", "resolvedModel": "claude-opus-9-5", "displayName": "Opus 9.5" },
+            { "value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5" },
+        ]);
+        let models = claude_models(&offers);
+        let list: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.group.as_str())).collect();
+        let expected = [
+            ("claude-opus-9-5", "Claude Opus 9.5", ""),
+            ("claude-haiku-4-5-20251001", "Claude Haiku 4.5", ""),
+            ("claude-opus-9", "Claude Opus 9", "group.older"),
+        ];
+        assert_eq!(list, expected);
+        assert_eq!(models[0].efforts, ["low", "high"]);
+        assert!(models[1].efforts.is_empty());
+        // One that does not tell leaves the list we know.
+        assert!(claude_models(&Value::Null).is_empty() && claude_known().len() == 4);
+    }
+
+    #[test]
     fn codex_lists_the_models_of_its_app() {
         let catalog = json!({ "models": [
             { "slug": "gpt-9-sol", "display_name": "GPT-9-Sol", "visibility": "list", "description": "Fast",
@@ -775,6 +861,21 @@ mod tests {
         println!("{found}");
         std::fs::remove_dir_all(&folder).unwrap();
         assert!(found.contains("CANARY-PUBLIC") && !found.contains("CANARY-SECRET"));
+    }
+
+    /// `cargo test look_for_real -- --ignored --nocapture`: what each one here offers. Free.
+    #[test]
+    #[ignore = "needs the assistants, signed in"]
+    fn look_for_real() {
+        for tool in [Tool::Claude, Tool::Codex, Tool::Grok, Tool::OpenCode] {
+            let start = Instant::now();
+            let found = tool.look();
+            println!("{}: {:?}, {} in {:?}", tool.name(), found.state, found.models.len(), start.elapsed());
+            for model in &found.models {
+                println!("  [{}] {} ({}) {:?} {:?}", model.group, model.name, model.id, model.efforts, model.speeds);
+            }
+            assert!(found.state != State::Ready || !found.models.is_empty());
+        }
     }
 
     #[test]

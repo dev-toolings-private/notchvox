@@ -2,6 +2,11 @@
 
 What changed in each version of Notchvox, the newest first.
 
+## Unreleased
+
+- The list of Claude models is the one Claude Code gives, older versions last. It was
+  written in Notchvox, which only knew four of them.
+
 ## 0.1.3, 2026-12-22
 
 - The version is written at the foot of the window's side, and in **Settings → General**
