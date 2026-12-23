@@ -3,6 +3,8 @@
 //! - with a model of the user's provider, for everything else. It gets the names of the
 //!   controls, never a picture nor what fields contain, and chooses among `Act`s.
 //!
+//! The window is read while the user speaks, and `listener.rs` hears them.
+//!
 //! Whoever chose it, an act that sends, deletes, buys or signs waits for the user's
 //! word (`risk`). Escape stops everything, and so does the mouse when the user takes it.
 
@@ -17,12 +19,19 @@ use serde_json::Value;
 
 use crate::cloud::Cloud;
 use crate::config::Config;
+use crate::ear::{Ear, Sentences};
 use crate::hands::{self, App, Eyes, KEYS, Open, Scene};
+use crate::listener::{Heard, Known, Listener};
+use crate::live::Live;
 use crate::place::{self, Place};
 use crate::win::Hwnd;
 use crate::{context, journal, t};
 
 const PROMPT: &str = include_str!("order_prompt.txt");
+/// How a model that reads the order answers, and how one that hears it does.
+const IN_WRITING: &str = "Answer with one JSON object and nothing else:";
+const BY_CALLING: &str = "You hear the order. Call the tool \"act\" at once, without a word before it. \
+    Leave out \"done\" when it is true, and \"say\" when it is empty. The whole form is:";
 /// Times a model may look at what it did and go on.
 const ROUNDS: usize = 8;
 /// Beyond, the list costs more time than it helps.
@@ -31,6 +40,10 @@ const CONTROLS: usize = 250;
 const PATIENCE: Duration = Duration::from_secs(20);
 /// An app shows what an act changed.
 const SETTLE: Duration = Duration::from_millis(150);
+/// What was seen this long ago may have changed.
+const FRESH: Duration = Duration::from_secs(3);
+/// A model this slow will not answer.
+const ANSWER: Duration = Duration::from_secs(15);
 /// A started app shows its window.
 const START: Duration = Duration::from_secs(5);
 /// A hand that rests on the mouse moves it a little.
@@ -92,10 +105,14 @@ impl Drop for Driving {
     }
 }
 
-/// Carries out `words`, said until `spoken`, on that window.
-pub fn begin(words: String, spoken: Instant, window: Hwnd, config: Config, cloud: Option<Cloud>) -> Driving {
+/// Reads that window while the user speaks, then carries out what `Listener` hears.
+pub fn begin(window: Hwnd, config: Config, cloud: Option<Cloud>) -> (Driving, Listener) {
     let (events, seen) = channel();
     let (word, answers) = channel();
+    let ((known, to_know), (to, heard)) = (channel(), channel());
+    let line = cloud.as_ref().filter(|_| config.control == "model").and_then(Cloud::line);
+    let live = line.map(|line| Live::open(line, PROMPT.replace(IN_WRITING, BY_CALLING)));
+    let listener = Listener::new(to_know, Ear::open(&config.language), live, to);
     let stop = Arc::new(AtomicBool::new(false));
     let mut hands = Hands {
         config,
@@ -103,20 +120,30 @@ pub fn begin(words: String, spoken: Instant, window: Hwnd, config: Config, cloud
         events: events.clone(),
         answers,
         stop: stop.clone(),
-        spoken,
+        spoken: Instant::now(),
         first: None,
         rounds: 0,
         mouse: hands::mouse(),
     };
     thread::spawn(move || {
-        let result = hands.carry_out(&words, window);
+        let result = hands.carry_out(window, known, &heard);
+        // Nothing was said, or the user changed their mind.
+        let Some(result) = result.transpose() else { return };
         hands.log(&result);
         let _ = events.send(match result {
             Ok(say) => Event::Done(say),
             Err(err) => Event::Failed(format!("{err:#}")),
         });
     });
-    Driving { events: seen, stop, word, asks: false }
+    (Driving { events: seen, stop, word, asks: false }, listener)
+}
+
+/// The model that chooses the acts.
+enum Mind {
+    /// It heard the order.
+    Live(Live),
+    /// It gets it in writing.
+    Cloud(Cloud),
 }
 
 struct Hands {
@@ -133,43 +160,88 @@ struct Hands {
 }
 
 impl Hands {
-    /// What to tell the user at the end. Empty when what happened is enough.
-    fn carry_out(&mut self, words: &str, mut window: Hwnd) -> anyhow::Result<String> {
+    /// What to tell the user at the end: empty when what happened is enough, and nothing
+    /// when there was no order.
+    fn carry_out(
+        &mut self,
+        mut window: Hwnd,
+        known: Sender<Known>,
+        heard: &Receiver<Heard>,
+    ) -> anyhow::Result<Option<String>> {
         let eyes = Eyes::open()?;
         let mut scene = eyes.look(window, &self.config.context_exclude)?;
-        let (windows, apps) = (hands::open_windows(), hands::apps());
-        if let Some(act) = reflex(words, &World::of(&scene, &windows, &apps)) {
-            self.does(&act, &scene, true)?;
-            return Ok(String::new());
+        let (seen, windows, apps) = (Instant::now(), hands::open_windows(), hands::apps());
+        let sentences = sentences(&World::of(&scene, &windows, &apps), &self.config.language);
+        // Neither read nor worked by a model.
+        let screen = (!scene.private).then(|| told(None, &scene, &windows, &[]));
+        let _ = known.send(Known { sentences, screen });
+
+        // The user is still speaking.
+        let Ok(heard) = heard.recv() else { return Ok(None) };
+        (self.spoken, self.mouse) = (heard.spoken, hands::mouse());
+        if let Some(words) = &heard.words {
+            if seen.elapsed() > FRESH {
+                scene = eyes.look(window, &self.config.context_exclude)?;
+            }
+            if let Some(act) = reflex(words, &World::of(&scene, &windows, &apps)) {
+                self.does(&act, &scene, true)?;
+                return Ok(Some(String::new()));
+            }
         }
         if self.config.control != "model" {
             bail!(t!("order.not_understood"));
         }
-        let Some(cloud) = self.cloud.clone() else { bail!(t!("order.needs_key")) };
+        let mut mind = match (heard.live, self.cloud.clone()) {
+            (Some(live), _) => Mind::Live(live),
+            (None, Some(cloud)) => Mind::Cloud(cloud),
+            (None, None) => bail!(t!("order.needs_key")),
+        };
+        let (words, mut plan) = (heard.words.as_deref(), heard.plan);
         let mut done: Vec<String> = Vec::new();
         while self.rounds < ROUNDS {
-            // Neither read nor worked by a model, wherever it was led from.
+            // Wherever the model was led from.
             if scene.private {
                 bail!(t!("order.private"));
             }
             self.rounds += 1;
+            let answer = match plan.take() {
+                Some(answer) => answer,
+                None => self.decide(&mut mind, words, &scene, &done)?,
+            };
             let windows = hands::open_windows();
-            let world = World::of(&scene, &windows, &apps);
-            let answer = cloud.decide(PROMPT, &told(words, &scene, &windows, &done))?;
-            let plan = read(&answer, &world)?;
+            let plan = read(&answer, &World::of(&scene, &windows, &apps))?;
             self.still_wanted()?;
             for act in &plan.acts {
                 self.does(act, &scene, false)?;
                 done.push(says(act, &scene));
             }
             if plan.done || plan.acts.is_empty() {
-                return Ok(plan.say);
+                return Ok(Some(plan.say));
             }
             thread::sleep(SETTLE);
             window = Hwnd::of_another_app().unwrap_or(window);
             scene = eyes.look(window, &self.config.context_exclude)?;
         }
         bail!(t!("order.too_long"))
+    }
+
+    fn decide(&self, mind: &mut Mind, words: Option<&str>, scene: &Scene, done: &[String]) -> anyhow::Result<String> {
+        let windows = hands::open_windows();
+        let live = match mind {
+            Mind::Cloud(cloud) => return cloud.decide(PROMPT, &told(words, scene, &windows, done)),
+            Mind::Live(live) => live,
+        };
+        let known = told(None, scene, &windows, done);
+        if done.is_empty() { live.ask(known) } else { live.go_on(known) }
+        let start = Instant::now();
+        loop {
+            match live.try_recv() {
+                Some(answer) => return answer,
+                None if start.elapsed() > ANSWER => bail!(t!("order.bad_answer")),
+                None if self.stop.load(Ordering::SeqCst) => bail!(t!("order.stopped")),
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
     }
 
     fn still_wanted(&self) -> anyhow::Result<()> {
@@ -342,53 +414,106 @@ impl<'a> World<'a> {
     }
 }
 
-/// Orders that are the same everywhere.
-const PHRASES: [(&str, &str); 22] = [
-    ("nouvel onglet|ouvre un nouvel onglet|ouvre un onglet|new tab|open a new tab", "ctrl+t"),
-    ("ferme l onglet|ferme cet onglet|fermer l onglet|close the tab|close this tab|close tab", "ctrl+w"),
-    ("rouvre l onglet|rouvre le dernier onglet|reopen the tab", "ctrl+shift+t"),
-    ("onglet suivant|next tab", "ctrl+tab"),
-    ("onglet precedent|previous tab", "ctrl+shift+tab"),
-    ("retour|reviens|reviens en arriere|page precedente|go back|back", "alt+left"),
-    ("avance|page suivante|go forward|forward", "alt+right"),
-    ("actualise|rafraichis|recharge|actualise la page|recharge la page|refresh|reload", "f5"),
-    ("tout en haut|va tout en haut|remonte tout en haut|go to the top", "ctrl+home"),
-    ("tout en bas|va tout en bas|descends tout en bas|go to the bottom", "ctrl+end"),
-    ("copie|copie ca|copy|copy that", "ctrl+c"),
-    ("coupe|coupe ca|cut", "ctrl+x"),
-    ("colle|colle ca|paste", "ctrl+v"),
-    ("annule|annule ca|undo", "ctrl+z"),
-    ("retablis|refais|redo", "ctrl+y"),
-    ("selectionne tout|tout selectionner|select all", "ctrl+a"),
-    ("enregistre|sauvegarde|save", "ctrl+s"),
-    ("entree|appuie sur entree|press enter|enter", "enter"),
-    ("ferme la fenetre|ferme cette fenetre|close the window|close this window", "alt+f4"),
-    ("agrandis|agrandis la fenetre|plein ecran|maximize", "win+up"),
-    ("monte le son|plus fort|volume up|louder", "volumeup"),
-    ("baisse le son|moins fort|volume down|quieter", "volumedown"),
+/// Orders that are the same everywhere: in French, in English, and what they press.
+/// Written as they are said: `ear.rs` listens for them too.
+const PHRASES: [(&str, &str, &str); 22] = [
+    ("nouvel onglet|ouvre un nouvel onglet|ouvre un onglet", "new tab|open a new tab", "ctrl+t"),
+    ("ferme l'onglet|ferme cet onglet|fermer l'onglet", "close the tab|close this tab|close tab", "ctrl+w"),
+    ("rouvre l'onglet|rouvre le dernier onglet", "reopen the tab", "ctrl+shift+t"),
+    ("onglet suivant", "next tab", "ctrl+tab"),
+    ("onglet précédent", "previous tab", "ctrl+shift+tab"),
+    ("retour|reviens|reviens en arrière|page précédente", "go back|back", "alt+left"),
+    ("avance|page suivante", "go forward|forward", "alt+right"),
+    ("actualise|rafraîchis|recharge|actualise la page|recharge la page", "refresh|reload", "f5"),
+    ("tout en haut|va tout en haut|remonte tout en haut", "go to the top", "ctrl+home"),
+    ("tout en bas|va tout en bas|descends tout en bas", "go to the bottom", "ctrl+end"),
+    ("copie|copie ça", "copy|copy that", "ctrl+c"),
+    ("coupe|coupe ça", "cut", "ctrl+x"),
+    ("colle|colle ça", "paste", "ctrl+v"),
+    ("annule|annule ça", "undo", "ctrl+z"),
+    ("rétablis|refais", "redo", "ctrl+y"),
+    ("sélectionne tout|tout sélectionner", "select all", "ctrl+a"),
+    ("enregistre|sauvegarde", "save", "ctrl+s"),
+    ("entrée|appuie sur entrée", "press enter|enter", "enter"),
+    ("ferme la fenêtre|ferme cette fenêtre", "close the window|close this window", "alt+f4"),
+    ("agrandis|agrandis la fenêtre|plein écran", "maximize", "win+up"),
+    ("monte le son|plus fort", "volume up|louder", "volumeup"),
+    ("baisse le son|moins fort", "volume down|quieter", "volumedown"),
 ];
-const DOWN: &str = "descends|descend|plus bas|defile|scrolle|scroll|scroll down|descends un peu|defile vers le bas|vers le bas";
-const UP: &str = "remonte|monte|plus haut|scroll up|remonte un peu|defile vers le haut|vers le haut";
+/// In French, then in English.
+type Said = [&'static str; 2];
+const DOWN: Said = [
+    "descends|descend|plus bas|défile|scrolle|descends un peu|défile vers le bas|vers le bas",
+    "scroll|scroll down",
+];
+const UP: Said = ["remonte|monte|plus haut|remonte un peu|défile vers le haut|vers le haut", "scroll up"];
 
-const CLICK: &str = "clique sur|cliquer sur|clic sur|clique|appuie sur|choisis|coche|decoche|click on|click|press|tap";
-const SELECT: &str = "selectionne|select";
-const OPEN: &str = "ouvre|ouvrir|lance|lancer|demarre|open|launch|start";
-const SHOW: &str = "va sur|va dans|vas sur|passe sur|bascule sur|affiche|montre|reviens sur|go to|switch to|show";
-const WRITE: &str = "ecris|tape|saisis|write|type";
-const SEARCH: &str = "cherche|recherche|search for|search";
+const CLICK: Said =
+    ["clique sur|cliquer sur|clic sur|clique|appuie sur|choisis|coche|décoche", "click on|click|press|tap"];
+const SELECT: Said = ["sélectionne", "select"];
+const OPEN: Said = ["ouvre|ouvrir|lance|lancer|démarre", "open|launch|start"];
+const SHOW: Said = ["va sur|va dans|vas sur|passe sur|bascule sur|affiche|montre|reviens sur", "go to|switch to|show"];
+/// Between the verb and the name, for the ear.
+const LINKS: Said = [
+    "le|la|les|l'|un|une|le bouton|l'onglet|le lien|la case|le dossier|le fichier|le champ|le menu",
+    "the|the button|the tab|the link|the menu",
+];
+/// Words of a name that are enough to say it.
+const SHORT_NAME: usize = 3;
+/// Beyond, names are sentences.
+const LONG_NAME: usize = 6;
+
+/// What `reflex` understands here, for the ear.
+fn sentences(world: &World, language: &str) -> Sentences {
+    let language = language.trim().to_lowercase();
+    let at = match language.get(..2) {
+        Some("fr") => 0,
+        Some("en") => 1,
+        // The verbs are not known in the others: a model will do.
+        _ => return Sentences::default(),
+    };
+    let list = |all: &'static str| all.split('|').map(String::from);
+    let mut names: Vec<String> = Vec::new();
+    let controls = world.controls.iter().take(CONTROLS).map(|(_, name)| *name);
+    let apps = world.apps.iter().map(|app| app.name.as_str());
+    for name in controls.chain(world.windows.iter().map(|w| w.app.as_str())).chain(apps) {
+        // « Budget 2026.txt » is said « budget 2026 », or « budget ».
+        let name = name.rsplit_once('.').filter(|(_, end)| (2..=4).contains(&end.len())).map_or(name, |(name, _)| name);
+        let spoken = name.replace(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’' && c != '-', " ");
+        let words: Vec<&str> = spoken.split_whitespace().collect();
+        let short = (1..words.len()).take(SHORT_NAME).map(|count| words[..count].join(" "));
+        names.extend(short.filter(|name| name.chars().count() > 3));
+        if (1..=LONG_NAME).contains(&words.len()) {
+            names.push(words.join(" "));
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    let phrases = PHRASES.iter().flat_map(|(fr, en, _)| list([fr, en][at]));
+    Sentences {
+        whole: phrases.chain(list(DOWN[at])).chain(list(UP[at])).collect(),
+        verbs: [CLICK, SELECT, OPEN, SHOW].iter().flat_map(|verbs| list(verbs[at])).collect(),
+        links: list(LINKS[at]).collect(),
+        names,
+    }
+}
+
+const WRITE: Said = ["écris|tape|saisis", "write|type"];
+const SEARCH: Said = ["cherche|recherche", "search for|search"];
 
 /// What the words clearly ask, or nothing: better slow than wrong.
 fn reflex(words: &str, world: &World) -> Option<Act> {
     let said = without_manners(&plain(words));
-    let is = |list: &str| list.split('|').any(|phrase| phrase == said);
+    let is = |lists: Said| lists.iter().any(|list| list.split('|').any(|phrase| plain(phrase) == said));
     if is(DOWN) || is(UP) {
         return Some(Act::Scroll { down: is(DOWN) });
     }
-    if let Some((_, keys)) = PHRASES.iter().find(|(list, _)| is(list)) {
+    if let Some((_, _, keys)) = PHRASES.iter().find(|(fr, en, _)| is([*fr, *en])) {
         return Some(Act::Press(keys));
     }
-    let after = |verbs: &str| {
-        let verb = verbs.split('|').find(|verb| said.strip_prefix(verb).is_some_and(|rest| rest.starts_with(' ')))?;
+    let after = |verbs: Said| {
+        let mut verbs = verbs.iter().flat_map(|list| list.split('|')).map(plain);
+        let verb = verbs.find(|verb| said.strip_prefix(verb.as_str()).is_some_and(|rest| rest.starts_with(' ')))?;
         let rest = without_article(said[verb.len()..].trim());
         (!rest.is_empty()).then_some((verb.split(' ').next()?.to_string(), rest.to_string()))
     };
@@ -565,7 +690,7 @@ fn distance(a: &str, b: &str) -> usize {
 // ----------------------------------------------------------------- the model
 
 /// What the model is told. Names only: neither titles nor what fields contain.
-fn told(words: &str, scene: &Scene, windows: &[Open], done: &[String]) -> String {
+fn told(words: Option<&str>, scene: &Scene, windows: &[Open], done: &[String]) -> String {
     let clean = |text: &str| context::redact(&text.replace(['<', '>', '\n', '\r'], " "));
     let mut open: Vec<&str> = windows.iter().map(|w| w.app.as_str()).collect();
     open.dedup();
@@ -573,9 +698,10 @@ fn told(words: &str, scene: &Scene, windows: &[Open], done: &[String]) -> String
         let here = if control.focused { " (the user is there)" } else { "" };
         format!("{at} {} {}{here}", control.kind, clean(&control.name))
     });
+    // A model that hears needs no words.
+    let order = words.map_or(String::new(), |words| format!("<order>{}</order>\n", words.replace(['<', '>'], " ")));
     format!(
-        "<order>{}</order>\n<app>{}</app>\n<open>{}</open>\n<done>{}</done>\n<controls>\n{}\n</controls>",
-        words.replace(['<', '>'], " "),
+        "{order}<app>{}</app>\n<open>{}</open>\n<done>{}</done>\n<controls>\n{}\n</controls>",
         scene.app,
         open.join(", "),
         done.iter().map(|act| clean(act)).collect::<Vec<_>>().join("; "),
@@ -633,6 +759,11 @@ fn read(answer: &str, world: &World) -> anyhow::Result<Plan> {
 mod tests {
     use super::*;
 
+    /// The settings of a user who wants orders.
+    fn turned_on() -> Config {
+        Config { control: "model".into(), ..Config::default() }
+    }
+
     const CONTROLS_SEEN: [(&str, &str); 12] = [
         ("tab", "Boîte de réception (3)"),
         ("button", "Nouveau message"),
@@ -687,6 +818,34 @@ mod tests {
         ] {
             assert_eq!(understood(words), act, "{words}");
         }
+    }
+
+    /// What the ear may hear must mean something here, whatever the name.
+    #[test]
+    fn the_ear_only_listens_for_what_is_understood() {
+        let (windows, apps) = (windows(), apps());
+        let world = World { controls: CONTROLS_SEEN.to_vec(), windows: &windows, apps: &apps, browser: true };
+        for language in ["fr", "en-US"] {
+            let ours = sentences(&world, language);
+            for words in &ours.whole {
+                assert!(reflex(words, &world).is_some(), "{words}");
+            }
+            for verb in &ours.verbs {
+                assert_eq!(reflex(&format!("{verb} Nouveau message"), &world).is_some(), true, "{verb}");
+            }
+            for link in &ours.links {
+                assert!(reflex(&format!("{} {link} Bloc-notes", ours.verbs[0]), &world).is_none());
+            }
+            for name in ["Rapport 2026", "Rapport", "Boîte de réception", "Nouveau message", "Chrome", "Slack"] {
+                assert!(ours.names.iter().any(|known| known == name), "{name}");
+            }
+        }
+        assert!(sentences(&world, "").whole.is_empty() && sentences(&world, "es").names.is_empty());
+    }
+
+    #[test]
+    fn a_model_that_hears_is_told_to_call() {
+        assert!(PROMPT.contains(IN_WRITING));
     }
 
     #[test]
@@ -771,7 +930,7 @@ mod tests {
         ("explorer", "Crée un nouveau dossier", "click Nouveau"),
         ("chrome", "Ouvre un nouvel onglet", "press ctrl+t"),
         ("chrome", "Va sur github.com", "search github.com"),
-        ("chrome", "Cherche la météo à Lyon", "search la météo à Lyon"),
+        ("chrome", "Cherche la météo à Lyon", "search la météo à Lyon|search météo à Lyon"),
         ("chrome", "Clique sur Paramètres", "click Paramètres"),
         ("chrome", "Clique sur le bouton Envoyer", "click Envoyer"),
         ("chrome", "Remonte", "scroll up"),
@@ -782,6 +941,17 @@ mod tests {
         ("Orca", "Va sur Chrome", "open Chrome"),
         ("Orca", "Descends", "scroll down"),
         ("Orca", "Annule ça", "press ctrl+z"),
+    ];
+
+    /// For `acts_for_real`: its sounds follow those of `BENCH`.
+    const ACTS: [(&str, &str, &str); 7] = [
+        ("explorer", "Ouvre le dossier Photos", "no"),
+        ("explorer", "Reviens", "no"),
+        ("explorer", "Crée un nouveau dossier qui s'appelle Vacances", "yes"),
+        ("chrome", "Mets réunion de lundi dans le titre et choisis la priorité haute", "no"),
+        ("chrome", "Écris bonjour à tous dans le champ message", "no"),
+        ("chrome", "Clique sur Envoyer", "no"),
+        ("chrome", "Clique sur Envoyer", "yes"),
     ];
 
     fn window_of(app: &str) -> Hwnd {
@@ -799,65 +969,94 @@ mod tests {
         wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
     }
 
-    /// Times every step of 20 orders with the real provider, and carries none out. The
-    /// sounds and the two windows come from `scripts/order-bench.ps1`, which runs this.
+    /// Says 20 orders at the pace of speech, two at a time, to the real provider, and
+    /// carries none out. The times are those of the app, from the last word to the moment
+    /// the first act would start. The sounds and the two windows come from
+    /// `scripts/order-bench.ps1`, which runs this.
     #[test]
     #[ignore = "needs the windows of scripts/order-bench.ps1 and an API key"]
     fn orders_for_real() {
         let _turn = context::one_at_a_time();
         let cloud = Cloud::pick("").expect("an API key");
-        let _ = cloud.check();
-        let config = Config::default();
-        let eyes = Eyes::open().unwrap();
+        let cloud = &cloud;
         hands::find_apps();
-        let (apps, mut firsts, mut right) = (hands::apps(), Vec::new(), 0);
-        let ms = |since: Instant| since.elapsed().as_millis();
-        println!("\n  app        heard  look  decide  first act   way     order -> acts");
-        for (at, (app, said, wanted)) in BENCH.iter().enumerate() {
+        let next = std::sync::Mutex::new(0..BENCH.len());
+        let results = std::sync::Mutex::new(Vec::new());
+        let one = |at: usize| {
+            let (app, said, wanted) = BENCH[at];
+            let (config, apps) = (turned_on(), hands::apps());
+            let eyes = Eyes::open().unwrap_or_else(|err| panic!("{app}: {err:#}"));
+            // Its names are the user's own: they stay here.
+            let ours = app != "Orca";
+            let ((known, to_know), (to, heard)) = (channel(), channel());
+            let live = cloud.line().filter(|_| ours).map(|line| Live::open(line, PROMPT.replace(IN_WRITING, BY_CALLING)));
+            let mut listener = Listener::new(to_know, Ear::open("fr"), live, to);
             let window = window_of(app);
-            let start = Instant::now();
-            let words = cloud.transcribe(&sound(at), 16_000, "fr", &[]).unwrap();
-            let heard = ms(start);
-            let start = Instant::now();
-            let scene = eyes.look(window, &config.context_exclude).unwrap();
-            let look = ms(start);
-            let start = Instant::now();
-            let windows = hands::open_windows();
-            let world = World::of(&scene, &windows, &apps);
-            let by_reflex = reflex(&words, &world);
-            let way = if by_reflex.is_some() { "reflex" } else { "model" };
-            let mut said_back = String::new();
-            let acts = match by_reflex {
-                Some(act) => Ok(vec![act]),
-                // Its names are the user's own: they stay here.
-                None if *app == "Orca" => Err(anyhow::anyhow!("left to the model, not asked")),
-                None => cloud
-                    .decide(PROMPT, &told(&words, &scene, &windows, &[]))
-                    .and_then(|answer| read(&answer, &world).with_context(|| answer))
-                    .map(|plan| {
+            thread::scope(|scope| {
+                let last = scope.spawn(move || {
+                    crate::voice::say(sound(at), &mut listener, Some(cloud))
+                });
+                let start = Instant::now();
+                let scene = eyes.look(window, &config.context_exclude).unwrap();
+                let windows = hands::open_windows();
+                let world = World::of(&scene, &windows, &apps);
+                let screen = ours.then(|| told(None, &scene, &windows, &[]));
+                known.send(Known { sentences: sentences(&world, "fr"), screen }).unwrap();
+                let look = start.elapsed().as_millis();
+                let heard = heard.recv_timeout(Duration::from_secs(20)).expect("an order");
+                let by_reflex = heard.words.as_deref().and_then(|words| reflex(words, &world));
+                let way = match (&by_reflex, &heard.plan) {
+                    (Some(_), _) => "here",
+                    (_, Some(_)) => "live",
+                    _ => "words",
+                };
+                let mut said_back = String::new();
+                let acts = match (by_reflex, &heard.plan) {
+                    (Some(act), _) => Ok(vec![act]),
+                    (None, Some(plan)) => read(plan, &world).with_context(|| plan.clone()).map(|plan| {
                         said_back = plan.say;
                         plan.acts
                     }),
-            };
-            let decide = ms(start);
-            // Heard from 250 ms of silence on, carried out after 600 at the soonest.
-            let first = (250 + heard).max(600) + look + decide;
-            let shown = match &acts {
-                Ok(acts) if acts.is_empty() => format!("nothing: {said_back}"),
-                Ok(acts) => acts.iter().map(|act| short(act, &scene)).collect::<Vec<_>>().join(", "),
-                Err(err) => format!("{err:#}"),
-            };
-            let good = wanted.split('|').any(|wanted| shown.to_lowercase().starts_with(&wanted.to_lowercase()));
-            right += usize::from(good);
-            firsts.push(first);
-            println!(
-                "{} {app:<9} {:>4} seen {heard:>5} {look:>5} {decide:>7} {first:>10}   {way:<7} {said} [{words}] -> {shown}",
-                if good { "+" } else { "-" },
-                scene.controls.len()
-            );
+                    (None, None) => Err(anyhow::anyhow!("left to a model that reads: {:?}", heard.words)),
+                };
+                let done = Instant::now();
+                let first = done.duration_since(last.join().unwrap()).as_millis();
+                let shown = match &acts {
+                    Ok(acts) if acts.is_empty() => format!("nothing: {said_back}"),
+                    Ok(acts) => acts.iter().map(|act| short(act, &scene)).collect::<Vec<_>>().join(", "),
+                    Err(err) => format!("{err:#}"),
+                };
+                let good = wanted.split('|').any(|wanted| shown.to_lowercase().starts_with(&wanted.to_lowercase()));
+                let line = format!(
+                    "{} {app:<9} {:>4} seen in {look:>4} ms {first:>6} ms  {way:<6} {said} -> {shown}",
+                    if good { "+" } else { "-" },
+                    scene.controls.len()
+                );
+                results.lock().unwrap().push((at, first, good, way, line));
+            });
+        };
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    while let Some(at) = { next.lock().unwrap().next() } {
+                        one(at);
+                    }
+                });
+            }
+        });
+        let mut results = results.into_inner().unwrap();
+        results.sort_by_key(|result| result.0);
+        println!();
+        results.iter().for_each(|(.., line)| println!("{line}"));
+        for way in ["here", "live", "words", ""] {
+            let mut firsts: Vec<_> = results.iter().filter(|r| way.is_empty() || r.3 == way).map(|r| r.1).collect();
+            firsts.sort_unstable();
+            if let (Some(slowest), median) = (firsts.last(), firsts.get(firsts.len() / 2)) {
+                let way = if way.is_empty() { "all" } else { way };
+                println!("{way}: {} orders, first act: median {} ms, slowest {slowest} ms", firsts.len(), median.unwrap());
+            }
         }
-        firsts.sort_unstable();
-        println!("right: {right}/20, first act: median {} ms, slowest {} ms", firsts[10], firsts[19]);
+        println!("right: {}/{}", results.iter().filter(|r| r.2).count(), results.len());
     }
 
     /// Carries orders out, in those two windows only, and looks at what became of them. It
@@ -868,11 +1067,13 @@ mod tests {
         let _turn = context::one_at_a_time();
         let cloud = Cloud::pick("");
         hands::find_apps();
-        // The order, the answer to its question if it asks one, and what the title of the
-        // window (or the folder) must say then.
-        let run = |window: Hwnd, words: &str, yes: bool| {
-            let start = Instant::now();
-            let mut driving = begin(words.into(), start, window, Config::default(), cloud.clone());
+        let mut orders = ACTS.iter().enumerate();
+        let mut run = |window: Hwnd| {
+            let (at, (_, words, yes)) = orders.next().unwrap();
+            let yes = *yes == "yes";
+            let (mut driving, mut listener) = begin(window, turned_on(), cloud.clone());
+            let (sound, voice) = (super::tests::sound(BENCH.len() + at), cloud.clone());
+            let said = thread::spawn(move || crate::voice::say(sound, &mut listener, voice.as_ref()));
             let (mut steps, mut first) = (Vec::new(), None);
             loop {
                 match driving.try_recv() {
@@ -881,7 +1082,7 @@ mod tests {
                         driving.answer(yes);
                     }
                     Some(Event::Doing(what)) => {
-                        first.get_or_insert(start.elapsed().as_millis());
+                        first.get_or_insert(Instant::now());
                         steps.push(what);
                     }
                     Some(Event::Done(say)) => break steps.push(format!("done {say}")),
@@ -889,9 +1090,11 @@ mod tests {
                     None => thread::sleep(Duration::from_millis(5)),
                 }
             }
-            let whole = start.elapsed().as_millis();
+            let (whole, said) = (Instant::now(), said.join().unwrap());
+            let after = |then: Instant| then.saturating_duration_since(said).as_millis();
             thread::sleep(Duration::from_millis(400));
-            println!("{words}\n    first {} ms, whole {whole} ms: {}", first.unwrap_or(0), steps.join(" | "));
+            let first = first.map_or(0, after);
+            println!("{words}\n    first {first} ms, whole {} ms: {}", after(whole), steps.join(" | "));
         };
         let mut wrong = Vec::new();
         let mut check = |what: &str, good: bool| {
@@ -901,22 +1104,22 @@ mod tests {
             }
         };
         let folder = window_of("explorer");
-        run(folder, "Ouvre le dossier Photos", false);
+        run(folder);
         check("the folder opened", hands::title(folder).starts_with("Photos"));
-        run(folder, "Reviens", false);
+        run(folder);
         check("and closed", hands::title(folder).starts_with("Notchvox-essai"));
-        run(folder, "Crée un nouveau dossier qui s'appelle Vacances", true);
+        run(folder);
         check("a folder was made", std::path::Path::new("target/orders/Notchvox-essai/Vacances").is_dir());
         let page = window_of("chrome");
-        run(page, "Mets réunion de lundi dans le titre et choisis la priorité haute", false);
+        run(page);
         // A title may well begin with a capital.
         let title = hands::title(page).to_lowercase();
         check(&format!("two fields were filled: {title}"), title.contains("réunion de lundi") && title.contains("haute"));
-        run(page, "Écris bonjour à tous dans le champ message", false);
+        run(page);
         check("the text is in its field", hands::title(page).to_lowercase().contains("message=bonjour à tous"));
-        run(page, "Clique sur Envoyer", false);
+        run(page);
         check("a no sends nothing", !hands::title(page).contains("sent"));
-        run(page, "Clique sur Envoyer", true);
+        run(page);
         check("a yes sends", hands::title(page).contains("sent"));
         assert!(wrong.is_empty(), "{wrong:?}");
     }

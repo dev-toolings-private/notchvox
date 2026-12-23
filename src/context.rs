@@ -8,6 +8,7 @@
 //! - token-looking strings are blanked; the content is never logged or stored;
 //! - the server keeps title and text away from a cloud LLM unless told otherwise.
 
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
@@ -20,10 +21,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextRange, IUIAutomationTreeWalker, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
-    TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_TextPatternId, UIA_ValuePatternId,
+    TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_IsEnabledPropertyId, UIA_TextPatternId,
+    UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId};
 use windows::core::{Interface, PWSTR, Result};
@@ -177,6 +180,10 @@ pub fn process_name(pid: u32) -> Option<String> {
 }
 
 pub fn automation() -> Result<IUIAutomation> {
+    // While a first thread sets UI Automation up, any other is refused (E_FAIL). Part of
+    // that only happens at the first condition, so one is made here, for nothing.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|err| err.into_inner());
     // SAFETY: COM is initialised on this thread (`Com` guard held by the caller).
     unsafe {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
@@ -184,6 +191,7 @@ pub fn automation() -> Result<IUIAutomation> {
             let _ = uia2.SetConnectionTimeout(UIA_TIMEOUT_MS);
             let _ = uia2.SetTransactionTimeout(UIA_TIMEOUT_MS);
         }
+        uia.CreatePropertyCondition(UIA_IsEnabledPropertyId, &VARIANT::from(true))?;
         Ok(uia)
     }
 }

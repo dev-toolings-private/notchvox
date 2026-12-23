@@ -456,6 +456,21 @@ struct Preparing {
 
 type Shortcut = (Modifiers, Code, &'static [&'static str]);
 
+/// The first one that no other program has, now ours.
+fn first_free(manager: &GlobalHotKeyManager, candidates: &[Shortcut]) -> Option<(HotKey, &'static [&'static str])> {
+    candidates.iter().find_map(|(mods, code, label)| {
+        let hotkey = HotKey::new(Some(*mods), *code);
+        manager.register(hotkey).is_ok().then_some((hotkey, *label))
+    })
+}
+
+fn order_keys() -> [Shortcut; 2] {
+    [
+        (Modifiers::CONTROL | Modifiers::ALT, Code::KeyK, &["Ctrl", "Alt", "K"]),
+        (Modifiers::CONTROL | Modifiers::SHIFT, Code::F12, &["Ctrl", "Maj", "F12"]),
+    ]
+}
+
 /// A shortcut released sooner than this was tapped, not held.
 const TAP: Duration = Duration::from_millis(400);
 
@@ -575,13 +590,7 @@ impl Island {
             (Modifiers::CONTROL | Modifiers::SHIFT, Code::F10, &["Ctrl", "Maj", "F10"]),
         ];
         let hotkeys = GlobalHotKeyManager::new().map_err(|err| journal::note(t!("journal.no_hotkeys", error = err))).ok();
-        let first_free = |candidates: &[Shortcut]| {
-            let manager = hotkeys.as_ref()?;
-            candidates.iter().find_map(|(mods, code, label)| {
-                let hotkey = HotKey::new(Some(*mods), *code);
-                manager.register(hotkey).is_ok().then_some((hotkey, *label))
-            })
-        };
+        let first_free = |candidates: &[Shortcut]| first_free(hotkeys.as_ref()?, candidates);
         let paste_last: [Shortcut; 2] = [
             (Modifiers::ALT | Modifiers::SHIFT, Code::KeyZ, &["Alt", "Maj", "Z"]),
             (Modifiers::CONTROL | Modifiers::ALT, Code::KeyV, &["Ctrl", "Alt", "V"]),
@@ -592,11 +601,7 @@ impl Island {
         ];
         let (dictate, ask, paste_last) = (first_free(&dictate), first_free(&ask), first_free(&paste_last));
         let prepare = first_free(&prepare);
-        let order: [Shortcut; 2] = [
-            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyK, &["Ctrl", "Alt", "K"]),
-            (Modifiers::CONTROL | Modifiers::SHIFT, Code::F12, &["Ctrl", "Maj", "F12"]),
-        ];
-        let order = (config.control != "off").then(|| first_free(&order)).flatten();
+        let order = config.takes_orders().then(|| first_free(&order_keys())).flatten();
         if order.is_some() {
             std::thread::spawn(hands::find_apps);
         }
@@ -697,7 +702,7 @@ impl Island {
             island.look_for_agents(cx);
         }
         match std::env::var("NOTCHVOX_DEMO").as_deref() {
-            Ok("window" | "window-wide" | "window-privacy") => island.open_window(Page::Settings, None, cx),
+            Ok("window" | "window-wide" | "window-privacy" | "window-keys") => island.open_window(Page::Settings, None, cx),
             Ok("window-assistant") => island.open_window(Page::Settings, None, cx),
             Ok(demo) if demo.starts_with("update") && !matches!(demo, "update-bar" | "update-menu") => {
                 island.open_window(Page::Talk, None, cx);
@@ -1212,9 +1217,12 @@ impl Island {
                 self.heard_question(text, cx);
                 return;
             }
-            voice::Event::Order(text, spoken) => {
+            // Its acts may already be done: the bar stays busy until `follow_order` says so,
+            // so that Escape stops them.
+            voice::Event::Order => {
                 self.end_voice();
-                self.heard_order(text, spoken, cx);
+                self.phase = if self.driving.is_some() { Phase::Thinking } else { Phase::Idle };
+                cx.notify();
                 return;
             }
             voice::Event::Written { to, sent, shell, text } => {
@@ -1230,16 +1238,19 @@ impl Island {
                 return;
             }
             voice::Event::Nothing => {
+                self.driving = None;
                 self.end_voice();
                 if !dictation && !self.meter.failed() {
                     self.complain(Notice::text(t!("speech.nothing")));
                 }
             }
             voice::Event::NoMicrophone => {
+                self.driving = None;
                 self.end_voice();
                 self.complain(no_microphone());
             }
             voice::Event::Error(message) => {
+                self.driving = None;
                 self.end_voice();
                 self.complain(Notice::text(message));
             }
@@ -1311,21 +1322,16 @@ impl Island {
             cx.notify();
             return;
         }
-        self.start_voice(Mode::Order, cx);
+        // The window the user is in, read while they speak.
+        let Some(window) = Hwnd::of_another_app().or(self.behind) else { return };
+        self.listen(cx);
+        self.mode = Some(Mode::Order);
+        let (driving, listener) = order::begin(window, self.voice.config().clone(), self.voice.cloud().cloned());
+        self.driving = Some(driving);
+        self.voice.start_order(self.meter.record(), listener);
         if let Ok(mut going) = self.going.lock() {
             *going = Some(t!("order.going").into());
         }
-    }
-
-    /// Carried out on the window the user is in. The bar stays busy meanwhile, so that
-    /// Escape stops it.
-    fn heard_order(&mut self, text: String, spoken: Instant, cx: &mut Context<Self>) {
-        let Some(window) = Hwnd::of_another_app().or(self.behind) else { return };
-        let (config, cloud) = (self.voice.config().clone(), self.voice.cloud().cloned());
-        self.driving = Some(order::begin(text.clone(), spoken, window, config, cloud));
-        self.phase = Phase::Thinking;
-        self.heard = text;
-        cx.notify();
     }
 
     fn follow_order(&mut self, cx: &mut Context<Self>) {
@@ -1341,6 +1347,7 @@ impl Island {
                 order::Event::Confirm(what) => self.notice = Some(self.question_of_order(&what)),
                 order::Event::Done(say) | order::Event::Failed(say) => {
                     self.driving = None;
+                    self.voice.cancel();
                     self.end_voice();
                     self.notice = (!say.is_empty()).then(|| Notice::text(say));
                 }
@@ -1800,14 +1807,39 @@ impl Island {
     }
 
     /// Their names and keys, as they could be registered.
-    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 5] {
+    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 4] {
         [
             (t!("bar.dictate"), self.dictate.map(|(_, keys)| keys)),
             (t!("bar.ask"), self.ask.map(|(_, keys)| keys)),
             (t!("brief.shortcut"), self.prepare.map(|(_, keys)| keys)),
-            (t!("order.shortcut"), self.order.map(|(_, keys)| keys)),
             (t!("bar.paste_last"), self.paste_last.map(|(_, keys)| keys)),
         ]
+    }
+
+    /// The same for orders, once they are on.
+    pub fn order_shortcut(&self) -> Option<(&'static str, Option<&'static [&'static str]>)> {
+        let on = self.voice.config().takes_orders();
+        on.then(|| (t!("order.shortcut"), self.order.map(|(_, keys)| keys)))
+    }
+
+    /// Works at once: the shortcut is taken, or given back to the other apps.
+    pub fn set_orders(&mut self, on: bool, cx: &mut Context<Self>) {
+        let control = if on { "model" } else { "off" };
+        self.voice.edit(|config| config.control = control.into());
+        self.remember("control", control);
+        if on {
+            if self.order.is_none() {
+                self.order = self.hotkeys.as_ref().and_then(|manager| first_free(manager, &order_keys()));
+            }
+            std::thread::spawn(hands::find_apps);
+            return;
+        }
+        if self.driving.is_some() {
+            self.cancel(cx);
+        }
+        if let (Some((hotkey, _)), Some(manager)) = (self.order.take(), &self.hotkeys) {
+            let _ = manager.unregister(hotkey);
+        }
     }
 
     pub fn set_sounds(&mut self, on: bool) {
@@ -2231,13 +2263,14 @@ impl Island {
             return;
         }
         let question = !matches!(self.mode, Some(Mode::Dictation | Mode::Order)) && self.driving.is_none();
+        let acting = self.phase == Phase::Thinking;
         if self.mode.is_none() {
             self.speech.send(speech::Command::Stop);
         }
         self.voice.cancel();
         self.end_voice();
         self.preparing = None;
-        if self.driving.take().is_some() {
+        if self.driving.take().is_some() && acting {
             self.notice = Some(Notice::text(t!("order.stopped")));
         }
         if question {

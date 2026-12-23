@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::agent::Source;
 use crate::keys;
+use crate::live::Line;
 use crate::polish::Entry;
 use crate::t;
 
@@ -31,6 +32,8 @@ pub struct Provider {
     language: &'static str,
     vocabulary: Vocabulary,
     chat: &'static str,
+    /// A model that takes orders by voice and answers with acts: see `live.rs`.
+    live: Option<&'static str>,
     /// Extra chat settings, as JSON: these models must not think before a rewrite.
     options: &'static str,
     /// Models for the questions: id, name, what to expect (a key of `locales/`).
@@ -64,6 +67,7 @@ pub const PROVIDERS: [Provider; 3] = [
         language: "language",
         vocabulary: Vocabulary::Unknown,
         chat: "mistral-small-latest",
+        live: None,
         options: r#"{"temperature":0}"#,
         questions: &[
             ("mistral-medium-latest", "Mistral Medium", "model.balanced"),
@@ -80,6 +84,7 @@ pub const PROVIDERS: [Provider; 3] = [
         language: "language",
         vocabulary: Vocabulary::Prompt,
         chat: "openai/gpt-oss-20b",
+        live: None,
         options: r#"{"temperature":0,"reasoning_effort":"low","include_reasoning":false}"#,
         questions: &[
             ("openai/gpt-oss-120b", "GPT-OSS 120B", "model.abler"),
@@ -96,6 +101,8 @@ pub const PROVIDERS: [Provider; 3] = [
         language: "languages[]",
         vocabulary: Vocabulary::Field("keywords[]"),
         chat: "gpt-6-luna",
+        // Its « mini » is no faster, and got 5 orders out of 20 wrong (2026-12-23).
+        live: Some("gpt-realtime-2.1"),
         options: r#"{"temperature":0,"reasoning_effort":"none"}"#,
         questions: &[
             ("gpt-6.2-sol", "GPT-6.2 Sol", "model.balanced"),
@@ -239,6 +246,12 @@ impl Cloud {
         let answer = self.read(response)?;
         let text = answer["choices"][0]["message"]["content"].as_str().context(t!("cloud.no_text"))?;
         Ok(text.trim().trim_start_matches("<transcript>").trim_end_matches("</transcript>").trim().to_string())
+    }
+
+    /// Its model that takes orders by voice, if it has one.
+    pub fn line(&self) -> Option<Line> {
+        let url = format!("{}/realtime", self.base.replacen("http", "ws", 1));
+        Some(Line { url, key: self.key.clone(), model: self.provider.live?, name: self.provider.name })
     }
 
     /// What to do for a spoken order, as JSON: see `order_prompt.txt`.

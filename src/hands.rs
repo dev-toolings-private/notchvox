@@ -59,6 +59,10 @@ const BARE: usize = 4;
 const SHORT: usize = 300;
 /// An app shows what was typed.
 const WRITTEN: Duration = Duration::from_millis(400);
+/// The same, for a field that does not tell what it contains.
+const UNSEEN: Duration = Duration::from_millis(60);
+/// A field takes the keyboard.
+const FOCUS: Duration = Duration::from_millis(600);
 /// The provider of a control went quiet: usually a dialog it has just opened.
 const UIA_E_TIMEOUT: i32 = 0x8013_1505_u32 as i32;
 
@@ -68,6 +72,39 @@ pub struct Control {
     pub focused: bool,
     place: RECT,
     element: IUIAutomationElement,
+}
+
+impl Control {
+    /// Letters typed too early go to whatever had the focus, where each may be a shortcut:
+    /// nothing is typed until the field has it.
+    fn take_focus(&self) -> anyhow::Result<()> {
+        let start = Instant::now();
+        // SAFETY: COM calls on an interface owned by this thread.
+        unsafe {
+            self.element.SetFocus().context(t!("order.gone"))?;
+            let mut asked = start;
+            while !self.element.CurrentHasKeyboardFocus().is_ok_and(|has| has.as_bool()) {
+                if start.elapsed() > FOCUS {
+                    bail!(t!("order.not_written"));
+                }
+                // A window that was just brought to the front may have put it back.
+                if asked.elapsed() > FOCUS / 4 {
+                    asked = Instant::now();
+                    let _ = self.element.SetFocus();
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
+    }
+
+    fn value(&self) -> Option<String> {
+        // SAFETY: COM calls on interfaces owned by this thread.
+        unsafe {
+            let pattern = self.element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            Some(String::from_utf16_lossy(&pattern.CurrentValue().ok()?))
+        }
+    }
 }
 
 /// A window at one moment.
@@ -447,38 +484,34 @@ impl Scene {
     /// Writes where the user is, or in that field. `true` in a bare terminal.
     pub fn write(&self, into: Option<usize>, text: &str, config: &Config) -> anyhow::Result<bool> {
         self.take_the_keyboard()?;
-        if let Some(at) = into {
-            let field = self.controls.get(at).context(t!("order.gone"))?;
-            // SAFETY: a COM call on an interface owned by this thread.
-            unsafe { field.element.SetFocus() }.context(t!("order.gone"))?;
-            thread::sleep(Duration::from_millis(30));
+        let field = into.map(|at| self.controls.get(at).context(t!("order.gone"))).transpose()?;
+        if let Some(field) = field {
+            field.take_focus()?;
         }
         // A short line needs no clipboard, which takes half a second to give back.
-        if !text.contains(['\n', '\r']) && text.chars().count() <= SHORT {
-            let shell = place::in_front(false) == Place::Shell;
-            type_keys(text)?;
-            self.wait_for_text(into, text);
-            return Ok(shell);
+        if text.contains(['\n', '\r']) || text.chars().count() > SHORT {
+            return voice::type_in(text, config);
         }
-        voice::type_in(text, config)
-    }
-
-    /// The letters are only on their way: an act that moves the focus now would send the last
-    /// ones elsewhere. What the field contains is compared here, and goes nowhere.
-    fn wait_for_text(&self, into: Option<usize>, text: &str) {
+        let shell = place::in_front(false) == Place::Shell;
+        let before = field.and_then(Control::value);
+        type_keys(text)?;
+        // The letters are only on their way: an act that moves the focus now would send the
+        // last ones elsewhere. What the field contains is compared here, and goes nowhere.
         let start = Instant::now();
-        let field = into.and_then(|at| self.controls.get(at));
-        // SAFETY: COM calls on interfaces owned by this thread.
-        let value = |field: &Control| unsafe {
-            let pattern = field.element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
-            pattern.CurrentValue().ok().map(|value| String::from_utf16_lossy(&value))
-        };
-        while start.elapsed() < WRITTEN {
-            if field.and_then(value).is_some_and(|value| value.contains(text)) {
-                return;
+        match (field, before) {
+            (Some(field), Some(before)) => {
+                while !field.value().is_some_and(|value| value != before && value.contains(text)) {
+                    if start.elapsed() > WRITTEN {
+                        // Some fields write it their own way, with a capital for instance.
+                        let changed = field.value().is_none_or(|value| value != before);
+                        return if changed { Ok(shell) } else { bail!(t!("order.not_written")) };
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
-            thread::sleep(Duration::from_millis(15));
+            _ => thread::sleep(UNSEEN),
         }
+        Ok(shell)
     }
 
     /// Through the address bar.
@@ -606,6 +639,45 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     use super::*;
+
+    /// The field of a window that was behind another one, eight times in a row.
+    #[test]
+    #[ignore = "acts on the windows of scripts/order-bench.ps1"]
+    fn writes_after_a_switch_for_real() {
+        let _turn = context::one_at_a_time();
+        let folder = find("CabinetWClass", "Notchvox-essai").unwrap();
+        let page = find("Chrome_WidgetWin_1", "Notchvox-essai").unwrap();
+        let eyes = Eyes::open().unwrap();
+        for n in 0..8 {
+            show(folder).unwrap();
+            thread::sleep(Duration::from_millis(150));
+            let scene = eyes.look(page, &[]).unwrap();
+            let name = if n % 2 == 0 { "Titre" } else { "Message" };
+            let field = scene.controls.iter().position(|c| c.kind == "field" && c.name == name).unwrap();
+            let start = Instant::now();
+            scene.write(Some(field), &format!("essai{n}"), &Config::default()).unwrap();
+            println!("written in {} ms", start.elapsed().as_millis());
+            assert!(scene.controls[field].value().unwrap().contains(&format!("essai{n}")));
+        }
+        // The other field did not get any of it. The page says so in its title, a little later.
+        let start = Instant::now();
+        while !title(page).contains("essai7") && start.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let title = title(page);
+        assert!((0..8).all(|n| title.matches(&format!("essai{n}")).count() == 1), "{title}");
+    }
+
+    /// Two orders close to each other, or an order while the app reads another window.
+    #[test]
+    fn eyes_open_side_by_side() {
+        let failed: Vec<String> = thread::scope(|scope| {
+            let open = |_| (0..20).filter_map(|n| Some(format!("{n}: {:#}", Eyes::open().err()?))).collect::<Vec<_>>();
+            let lanes: Vec<_> = (0..4).map(|lane| scope.spawn(move || open(lane))).collect();
+            lanes.into_iter().flat_map(|lane| lane.join().unwrap()).collect()
+        });
+        assert!(failed.is_empty(), "{failed:?}");
+    }
 
     #[test]
     fn only_known_keys_are_pressed() {

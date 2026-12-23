@@ -24,6 +24,7 @@ use crate::cloud::{self, Cloud};
 use crate::config::Config;
 use crate::context::{self, AppContext};
 use crate::journal::{self, Dictation};
+use crate::listener::Listener;
 use crate::orca::{self, Agent};
 use crate::place::{self, Place};
 use crate::t;
@@ -69,8 +70,8 @@ pub enum Event {
     /// The user went quiet, and that ended the recording. Another event follows.
     Ended,
     Question(String),
-    /// An order, and when its last word was said.
-    Order(String, Instant),
+    /// An order was understood, and is on its way: see `Listener`.
+    Order,
     /// The text is in place: in that agent of Orca, or in the focused app.
     Written {
         to: Option<Agent>,
@@ -156,6 +157,15 @@ impl Voice {
     /// Turns `sound` into text, and delivers it: to an agent of Orca, or to the
     /// focused app.
     pub fn start(&mut self, mode: Mode, sound: Receiver<Chunk>, to: Option<Agent>) {
+        self.record(mode, sound, to, None);
+    }
+
+    /// What is said goes to `listener`, at once.
+    pub fn start_order(&mut self, sound: Receiver<Chunk>, listener: Listener) {
+        self.record(Mode::Order, sound, None, Some(listener));
+    }
+
+    fn record(&mut self, mode: Mode, sound: Receiver<Chunk>, to: Option<Agent>, mut listener: Option<Listener>) {
         self.cancel();
         let (tx, rx) = channel();
         let key = Arc::new(Key::default());
@@ -174,7 +184,7 @@ impl Voice {
                 by: by.cloud.map_or(t!("server.yours"), |cloud| cloud.provider.name).into(),
                 ..Dictation::default()
             };
-            let result = session(mode, by, &config, &dictionary, sound, &key, &tx, &mut log);
+            let result = session(mode, by, &config, &dictionary, sound, &key, &tx, &mut log, listener.as_mut());
             if !key.cancelled.load(Ordering::SeqCst) {
                 log.problem = match &result {
                     Err(err) => Some(format!("{err:#}")),
@@ -232,6 +242,7 @@ fn session(
     key: &Key,
     events: &Sender<Event>,
     log: &mut Dictation,
+    mut listener: Option<&mut Listener>,
 ) -> anyhow::Result<Event> {
     let pressed = Instant::now();
     // The focused app says nothing about a text that goes elsewhere.
@@ -246,10 +257,14 @@ fn session(
     let mut silence = Silence::default();
     let mut released: Option<Instant> = None;
     let mut ahead = Ahead::default();
-    if let (Mode::Order, Some(cloud)) = (mode, by.cloud) {
+    if let (Some(listener), Some(cloud)) = (&listener, by.cloud)
+        && listener.needs_words()
+    {
         cloud.warm();
     }
+    let mut understood = false;
     loop {
+        let mut last = None;
         match sound.recv_timeout(Duration::from_millis(30)) {
             Ok(chunk) => {
                 if pcm.is_empty() {
@@ -261,7 +276,9 @@ fn session(
                 }
                 silence.hear(&new);
                 pcm.extend(new);
-                if let (Mode::Order, Some(cloud)) = (mode, by.cloud)
+                last = Some(chunk);
+                if let (Some(listener), Some(cloud)) = (&listener, by.cloud)
+                    && listener.needs_words()
                     && silence.spoke()
                     && silence.lasted() >= QUIET
                 {
@@ -273,6 +290,13 @@ fn session(
         }
         if key.cancelled.load(Ordering::SeqCst) {
             return Ok(Event::Nothing);
+        }
+        if let Some(listener) = &mut listener {
+            let spoken = Instant::now().checked_sub(silence.lasted()).unwrap_or(pressed);
+            if listener.hear(last.as_ref(), &pcm, silence.loud, spoken) {
+                understood = true;
+                break;
+            }
         }
         if key.released.load(Ordering::SeqCst) {
             let since = released.get_or_insert_with(Instant::now).elapsed();
@@ -306,6 +330,9 @@ fn session(
     log.sound = Duration::from_secs_f64(pcm.len() as f64 / f64::from(RATE));
     log.microphone = journal::microphone().map_or(String::new(), |(name, _)| name);
     save_for_debug(&pcm);
+    if understood {
+        return Ok(Event::Order);
+    }
     if pcm.is_empty() && released.is_some() {
         bail!(t!("microphone.not_ready"));
     }
@@ -315,6 +342,15 @@ fn session(
 
     // Given noise alone, speech models make words up.
     if !silence.spoke() {
+        return Ok(Event::Nothing);
+    }
+
+    if let Some(listener) = &mut listener
+        && listener.finish(&pcm, silence.loud, spoken, || key.cancelled.load(Ordering::SeqCst))
+    {
+        return Ok(Event::Order);
+    }
+    if key.cancelled.load(Ordering::SeqCst) {
         return Ok(Event::Nothing);
     }
 
@@ -360,7 +396,12 @@ fn session(
     }
     match mode {
         Mode::Question => return Ok(Event::Question(heard)),
-        Mode::Order => return Ok(Event::Order(heard, spoken)),
+        Mode::Order => {
+            if let Some(listener) = listener {
+                listener.words(heard, spoken);
+            }
+            return Ok(Event::Order);
+        }
         Mode::Dictation => {}
     }
     let text = polish::polish(&heard, &config.snippets, &entries);
@@ -661,11 +702,39 @@ fn health(agent: &ureq::Agent, base: &str) -> u8 {
     }
 }
 
+/// Says that recording to `listener`, as a microphone would, and tells when its last word
+/// was really said.
+#[cfg(test)]
+pub fn say(sound: Vec<i16>, listener: &mut Listener, cloud: Option<&Cloud>) -> Instant {
+    let last = sound.iter().rposition(|sample| sample.unsigned_abs() > 500).unwrap_or(0);
+    let (key, (to, from)) = (Key { hands_free: AtomicBool::new(true), ..Key::default() }, channel());
+    let start = Instant::now();
+    thread::spawn(move || {
+        for at in 0u32.. {
+            let from = at as usize * RATE as usize / 100;
+            let sample = |n| if n <= last { f32::from(sound[n]) / 32768.0 } else { 0.0 };
+            let samples = (from..from + RATE as usize / 100).map(sample).collect();
+            thread::sleep((start + Duration::from_millis(10) * (at + 1)).duration_since(Instant::now()));
+            if to.send(Chunk { rate: RATE, samples }).is_err() {
+                return;
+            }
+        }
+    });
+    let by = By { cloud, server_ready: false, to: None };
+    let (events, mut log) = (channel().0, Dictation::default());
+    session(Mode::Order, by, &Config::default(), &Mutex::default(), from, &key, &events, &mut log, Some(listener))
+        .unwrap();
+    start + Duration::from_secs_f64(last as f64 / f64::from(RATE))
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::ear::{Ear, Sentences};
+    use crate::listener::{Heard, Known};
+    use crate::live::{self, Line, Live};
 
     /// A server for `connections` recordings. The first one drops after the
     /// first sound when `drop_first`. Returns what each `end` contained, with the
@@ -732,7 +801,7 @@ mod tests {
             }
         });
         let last =
-            session(Mode::Question, by, &config, &Mutex::default(), sound_rx, &key, &events, &mut Dictation::default())
+            session(Mode::Question, by, &config, &Mutex::default(), sound_rx, &key, &events, &mut Dictation::default(), None)
                 .unwrap_or_else(|err| Event::Error(format!("{err:#}")));
         events_rx.try_iter().chain([last]).collect()
     }
@@ -816,7 +885,7 @@ mod tests {
         }
         let (events, events_rx) = channel();
         let mut log = Dictation::default();
-        let last = session(Mode::Question, SERVER, &config, &Mutex::default(), sound_rx, &key, &events, &mut log);
+        let last = session(Mode::Question, SERVER, &config, &Mutex::default(), sound_rx, &key, &events, &mut log, None);
         (events_rx.try_iter().chain([last.unwrap()]).filter(|e| !matches!(e, Event::Partial(_))).collect(), log.sound)
     }
 
@@ -843,7 +912,8 @@ mod tests {
     }
 
     /// Says an order, 100 ms of it every 20 ms, to a provider that gives these answers.
-    fn order(sounds: &[(usize, bool)], answers: Vec<(u16, &'static str)>) -> (Event, usize) {
+    /// Nothing on this PC understands it, and `live` may.
+    fn order(sounds: &[(usize, bool)], answers: Vec<(u16, &'static str)>, live: Option<Live>) -> (Heard, usize) {
         let (cloud, seen) = cloud::tests::provider(answers);
         let key = Key::default();
         key.hands_free.store(true, Ordering::SeqCst);
@@ -860,27 +930,49 @@ mod tests {
         });
         let by = By { cloud: Some(&cloud), server_ready: false, to: None };
         let (config, mut log) = (Config::default(), Dictation::default());
+        let ((known, known_rx), (to, heard)) = (channel(), channel());
+        known.send(Known { sentences: Sentences::default(), screen: Some("0 button Envoyer".into()) }).unwrap();
+        let mut listener = Listener::new(known_rx, Ear::open("none"), live, to);
+        let (key, events) = (&key, channel().0);
         let event =
-            session(Mode::Order, by, &config, &Mutex::default(), sound_rx, &key, &channel().0, &mut log).unwrap();
-        (event, seen.join().unwrap().len())
+            session(Mode::Order, by, &config, &Mutex::default(), sound_rx, key, &events, &mut log, Some(&mut listener));
+        assert_eq!(event.unwrap(), Event::Order);
+        (heard.recv().unwrap(), seen.join().unwrap().len())
     }
 
     /// The first answer is for the connection opened in advance.
     #[test]
     fn an_order_is_transcribed_during_the_silence_that_ends_it() {
-        let (event, requests) = order(&[(5, true), (12, false)], vec![(200, "{}"), (200, r#"{"text":"Descends."}"#)]);
-        let Event::Order(words, spoken) = event else { panic!("{event:?}") };
-        assert_eq!((words.as_str(), requests), ("Descends.", 2));
+        let answers = vec![(200, "{}"), (200, r#"{"text":"Descends."}"#)];
+        let (heard, requests) = order(&[(5, true), (12, false)], answers, None);
+        assert_eq!((heard.words.as_deref(), requests), (Some("Descends."), 2));
         // The silence was part of the wait, and counts as such.
-        assert!(spoken.elapsed() >= ORDER_PAUSE);
+        assert!(heard.spoken.elapsed() >= ORDER_PAUSE);
     }
 
     #[test]
     fn an_order_that_goes_on_after_a_pause_is_heard_whole() {
         let answers = vec![(200, "{}"), (200, r#"{"text":"Ouvre"}"#), (200, r#"{"text":"Ouvre Slack."}"#)];
-        let (event, requests) = order(&[(4, true), (4, false), (4, true), (12, false)], answers);
-        assert!(matches!(event, Event::Order(words, _) if words == "Ouvre Slack."));
-        assert_eq!(requests, 3);
+        let (heard, requests) = order(&[(4, true), (4, false), (4, true), (12, false)], answers, None);
+        assert_eq!((heard.words.as_deref(), requests), (Some("Ouvre Slack."), 3));
+    }
+
+    #[test]
+    fn a_model_that_listens_needs_no_words() {
+        let (line, _seen) = live::tests::provider(vec![r#"{"acts":[],"done":true}"#]);
+        let live = Live::open(line, String::new());
+        let (heard, requests) = order(&[(5, true), (30, false)], vec![], Some(live));
+        assert_eq!((heard.words, requests), (None, 0));
+        assert_eq!(heard.plan.as_deref(), Some(r#"{"acts":[],"done":true}"#));
+        assert!(heard.live.is_some());
+    }
+
+    #[test]
+    fn a_model_that_fails_leaves_it_to_the_words() {
+        let line = Line { url: "ws://127.0.0.1:9/".into(), key: "key".into(), model: "model", name: "Test" };
+        let live = Live::open(line, String::new());
+        let (heard, _) = order(&[(5, true), (30, false)], vec![(200, r#"{"text":"Descends."}"#)], Some(live));
+        assert_eq!((heard.words.as_deref(), heard.plan), (Some("Descends."), None));
     }
 
     /// Words spoken as the key goes up must reach the server.
@@ -905,7 +997,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
             }
         });
-        session(Mode::Question, SERVER, &config, &Mutex::default(), sound_rx, &key, &channel().0, &mut log).unwrap();
+        session(Mode::Question, SERVER, &config, &Mutex::default(), sound_rx, &key, &channel().0, &mut log, None).unwrap();
         assert!(log.sound > Duration::from_millis(800) && log.opening < Duration::from_millis(200));
         assert!(!log.transcription.is_zero() && log.cleanup.is_zero());
         let samples = server.join().unwrap()[0].0;
@@ -932,6 +1024,7 @@ mod tests {
             &Key::default(),
             &channel().0,
             &mut Dictation::default(),
+            None,
         );
         assert_eq!(err.unwrap(), Event::NoMicrophone);
     }

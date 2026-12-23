@@ -57,9 +57,9 @@ pub struct Config {
     pub brief_for: Vec<String>,
     /// The language of what is prepared: `en`, or `task` for the one it was said in.
     pub brief_language: String,
-    /// Prototype. How a spoken order is understood: `model`, by a model of the provider
-    /// when the few verbs known here are not enough, which gets the names of the controls
-    /// in sight; `reflex`, those verbs only; `off`, no order at all.
+    /// Prototype. How a spoken order is understood: `off`, no order at all, until the user
+    /// turns them on; `model`, by a model of the provider when the few verbs known here are
+    /// not enough, which gets the names of the controls in sight; `reflex`, those verbs only.
     pub control: String,
     /// Whether they may search the web.
     pub web: bool,
@@ -106,7 +106,7 @@ impl Default for Config {
             brief_model: "claude-sonnet-5-5".into(),
             brief_for: vec!["opus".into(), "sol".into()],
             brief_language: "en".into(),
-            control: "model".into(),
+            control: "off".into(),
             web: true,
             keep_conversations: true,
             updates: true,
@@ -141,6 +141,11 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Are orders on? Not for a word unknown here: names on the screen may leave the PC.
+    pub fn takes_orders(&self) -> bool {
+        matches!(self.control.as_str(), "model" | "reflex")
+    }
+
     /// The settings, and what to tell the user when the file cannot be used.
     pub fn load() -> (Self, Option<String>) {
         let path = dir().join("config.toml");
@@ -231,6 +236,13 @@ mod tests {
     fn the_example_file_is_the_default() {
         let example = include_str!("../config.example.toml");
         assert_eq!(toml::from_str::<Config>(example).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn orders_wait_to_be_turned_on() {
+        let takes = |text: &str| toml::from_str::<Config>(text).unwrap().takes_orders();
+        assert!(!takes("") && !takes("control = \"off\"") && !takes("control = \"modle\""));
+        assert!(takes("control = \"model\"") && takes("control = \"reflex\""));
     }
 
     #[test]

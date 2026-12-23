@@ -250,10 +250,11 @@ impl Control {
         let control = Self {
             island,
             page,
-            // `NOTCHVOX_DEMO=window-privacy` shows that part, to check it without clicking.
+            // `NOTCHVOX_DEMO=window-privacy` or `window-keys` shows that part, to check it without clicking.
             part: match std::env::var("NOTCHVOX_DEMO").as_deref() {
                 Ok("window-privacy") => Part::Privacy,
                 Ok("window-assistant") => Part::Assistant,
+                Ok("window-keys") => Part::Keys,
                 _ => Part::General,
             },
             settings: Settings::new(vec![], [false; PROVIDERS.len()]),
@@ -1114,7 +1115,9 @@ impl Control {
     }
 
     /// Each shortcut and its keys, or why it has none.
-    fn shortcut_rows(shortcuts: [(&'static str, Option<&'static [&'static str]>); 5]) -> Vec<AnyElement> {
+    fn shortcut_rows(
+        shortcuts: impl IntoIterator<Item = (&'static str, Option<&'static [&'static str]>)>,
+    ) -> Vec<AnyElement> {
         shortcuts
             .into_iter()
             .map(|(name, keys)| {
@@ -1333,6 +1336,20 @@ impl Control {
         let mut shortcuts = shortcuts;
         shortcuts.push(self.segments(t!("mouse.title"), mouse, None, cx));
 
+        let this = cx.weak_entity();
+        let ordered = island.read(cx).voice().config().takes_orders();
+        let mut orders = vec![Self::switch("orders", t!("order.title"), t!("order.says"), ordered, move |on, _, cx| {
+            let on = *on;
+            let _ = this.update(cx, |control, cx| {
+                let _ = control.island.update(cx, |island, cx| {
+                    island.set_orders(on, cx);
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        })];
+        orders.extend(Self::shortcut_rows(island.read(cx).order_shortcut()));
+
         let file = |name: &'static str, detail: &'static str, button: AnyElement| {
             Self::line()
                 .child(
@@ -1392,6 +1409,7 @@ impl Control {
                 .child(Self::group(t!("key.group"), self.key_rows(cx))),
             Part::Keys => page
                 .child(Self::group(t!("window.shortcuts"), shortcuts).child(Self::quiet(t!("window.shortcuts_says"))))
+                .child(Self::group(t!("order.group"), orders))
                 .child(Self::group(t!("send.group"), vec![send])),
             Part::Privacy => page
                 .child(Self::group(t!("window.privacy"), privacy))
