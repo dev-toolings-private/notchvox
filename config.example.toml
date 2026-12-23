@@ -60,6 +60,10 @@ web = true
 # files and links in sight, never a picture nor what fields contain. "reflex": a few verbs
 # only, nothing but your voice leaves.
 control = "off"
+# Whether that model may also get the texts and the drawings of the window in front, when
+# names are not enough: what a message or a document says goes to your provider then. Never
+# from the apps of `context_exclude`.
+control_sees = false
 # « Prepare »: the model of Claude Code that looks through your project, read-only.
 # claude-haiku-5-5 costs less, and is less precise.
 brief_model = "claude-sonnet-5-5"

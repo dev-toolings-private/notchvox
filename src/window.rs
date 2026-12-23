@@ -1348,6 +1348,18 @@ impl Control {
                 cx.notify();
             });
         })];
+        let this = cx.weak_entity();
+        let sees = island.read(cx).voice().config().control_sees;
+        let sees_says = if ordered { t!("order.sees_says") } else { t!("order.sees_needs_orders") };
+        let set_sees = move |on: &bool, _: &mut Window, cx: &mut App| {
+            let on = *on;
+            let _ = this.update(cx, |control, cx| {
+                let _ = control.island.update(cx, |island, _| island.set_sees(on));
+                cx.notify();
+            });
+        };
+        let title = t!("order.sees");
+        orders.push(Self::switch_if(ordered, "orders-see", title, sees_says, ordered && sees, set_sees));
         orders.extend(Self::shortcut_rows(island.read(cx).order_shortcut()));
 
         let file = |name: &'static str, detail: &'static str, button: AnyElement| {

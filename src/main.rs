@@ -30,6 +30,7 @@ mod paste;
 mod place;
 mod places;
 mod polish;
+mod sight;
 mod speech;
 mod startup;
 mod tools;

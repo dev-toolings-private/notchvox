@@ -1,9 +1,9 @@
 //! Prototype. What a spoken order sees and touches: the controls of a window, as
 //! Windows describes them to screen readers, and the few things done with them.
 //!
-//! No picture of the screen is ever taken. A control is worked through UI Automation
-//! when it allows it, which most do: the mouse does not move and the app may even be
-//! behind another one.
+//! A control is worked through UI Automation when it allows it, which most do: the mouse
+//! does not move and the app may even be behind another one. What Windows does not
+//! describe is found in the picture of the window (`sight.rs`), and clicked.
 //!
 //! Everything here belongs to one thread, which holds the `Eyes`.
 
@@ -33,6 +33,7 @@ use crate::config::Config;
 use crate::context::{self, Com};
 use crate::win::Hwnd;
 use crate::place::{self, Place};
+use crate::sight::{self, Mark, Picture};
 use crate::{paste, t, voice};
 
 /// What can be worked, and how it is called for the model that chooses.
@@ -51,10 +52,18 @@ const KINDS: [(UIA_CONTROLTYPE_ID, &str); 12] = [
     (UIA_TabItemControlTypeId, "tab"),
 ];
 
+/// A window being looked at: see `Scene::seeing`.
+pub type Seeing = thread::JoinHandle<Option<(Picture, Vec<Mark>)>>;
+/// What was only seen.
+pub const TEXT: &str = "text";
+pub const DRAWING: &str = "drawing";
+
 /// A name longer than this is a paragraph somebody made clickable.
 const NAME: usize = 80;
 /// Fewer controls than this is not a whole window: its own three buttons, no more.
 const BARE: usize = 4;
+/// Fewer than this, and most of the window is not described.
+const FEW: usize = 12;
 /// A text up to this long is typed; a longer one is pasted.
 const SHORT: usize = 300;
 /// An app shows what was typed.
@@ -71,26 +80,28 @@ pub struct Control {
     pub name: String,
     pub focused: bool,
     place: RECT,
-    element: IUIAutomationElement,
+    /// `None`: it was only seen.
+    element: Option<IUIAutomationElement>,
 }
 
 impl Control {
     /// Letters typed too early go to whatever had the focus, where each may be a shortcut:
     /// nothing is typed until the field has it.
     fn take_focus(&self) -> anyhow::Result<()> {
+        let element = self.element.as_ref().context(t!("order.gone"))?;
         let start = Instant::now();
         // SAFETY: COM calls on an interface owned by this thread.
         unsafe {
-            self.element.SetFocus().context(t!("order.gone"))?;
+            element.SetFocus().context(t!("order.gone"))?;
             let mut asked = start;
-            while !self.element.CurrentHasKeyboardFocus().is_ok_and(|has| has.as_bool()) {
+            while !element.CurrentHasKeyboardFocus().is_ok_and(|has| has.as_bool()) {
                 if start.elapsed() > FOCUS {
                     bail!(t!("order.not_written"));
                 }
                 // A window that was just brought to the front may have put it back.
                 if asked.elapsed() > FOCUS / 4 {
                     asked = Instant::now();
-                    let _ = self.element.SetFocus();
+                    let _ = element.SetFocus();
                 }
                 thread::sleep(Duration::from_millis(5));
             }
@@ -101,7 +112,8 @@ impl Control {
     fn value(&self) -> Option<String> {
         // SAFETY: COM calls on interfaces owned by this thread.
         unsafe {
-            let pattern = self.element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
+            let element = self.element.as_ref()?;
+            let pattern = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()?;
             Some(String::from_utf16_lossy(&pattern.CurrentValue().ok()?))
         }
     }
@@ -114,7 +126,9 @@ pub struct Scene {
     pub app: String,
     /// An app that must not be read (`context_exclude`): `controls` is empty then.
     pub private: bool,
+    /// What Windows describes, then what was only seen.
     pub controls: Vec<Control>,
+    picture: Option<Picture>,
 }
 
 pub struct Eyes {
@@ -160,7 +174,8 @@ impl Eyes {
     pub fn look(&self, window: Hwnd, exclude: &[String]) -> anyhow::Result<Scene> {
         let process = process_of(window.hwnd());
         let app = context::process_name(process).unwrap_or_default();
-        let mut scene = Scene { window, private: context::is_excluded(&app, exclude), app, controls: Vec::new() };
+        let private = context::is_excluded(&app, exclude);
+        let mut scene = Scene { window, private, app, controls: Vec::new(), picture: None };
         if scene.private {
             return Ok(scene);
         }
@@ -210,7 +225,7 @@ fn control(element: IUIAutomationElement) -> Option<Control> {
             return None;
         }
         let focused = element.CachedHasKeyboardFocus().is_ok_and(|f| f.as_bool());
-        Some(Control { kind, name, focused, place, element })
+        Some(Control { kind, name, focused, place, element: Some(element) })
     }
 }
 
@@ -270,6 +285,15 @@ pub fn title(window: Hwnd) -> String {
     // SAFETY: the buffer outlives the call.
     let length = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window.hwnd(), &mut title) };
     String::from_utf16_lossy(&title[..length.max(0) as usize])
+}
+
+#[cfg(test)]
+impl Hwnd {
+    /// Not in the taskbar.
+    pub fn is_shown(self) -> bool {
+        // SAFETY: a plain question about a window.
+        !unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(self.hwnd()) }.as_bool()
+    }
 }
 
 /// A window the user could go to.
@@ -383,11 +407,66 @@ pub fn show(window: Hwnd) -> anyhow::Result<()> {
 }
 
 impl Scene {
+    /// Looks at the window itself, for the texts and the drawings that Windows does not
+    /// describe. It stays on this PC. In a large window that takes half a second: names do
+    /// not wait for it.
+    pub fn seeing(&self) -> Option<Seeing> {
+        if self.private || self.picture.is_some() {
+            return None;
+        }
+        let window = self.window;
+        let known: Vec<_> = self.controls.iter().map(|c| (c.place, c.name.clone())).collect();
+        Some(thread::spawn(move || {
+            let picture = Picture::of(window.hwnd())?;
+            let marks = picture.marks(&known);
+            Some((picture, marks))
+        }))
+    }
+
+    /// Adds what was found, after what Windows describes: numbers stay right.
+    pub fn saw(&mut self, seeing: Seeing) {
+        let Some((picture, marks)) = seeing.join().ok().flatten() else { return };
+        self.controls.extend(marks.into_iter().map(|mark| Control {
+            kind: if mark.text.is_empty() { DRAWING } else { TEXT },
+            place: picture.on_screen(&mark.place),
+            name: mark.text,
+            focused: false,
+            element: None,
+        }));
+        self.picture = Some(picture);
+    }
+
+    /// Both, at once.
+    pub fn see(&mut self) {
+        if let Some(seeing) = self.seeing() {
+            self.saw(seeing);
+        }
+    }
+
+    /// Does Windows describe so little of it that names cannot be enough?
+    pub fn is_bare(&self) -> bool {
+        self.controls.iter().filter(|control| control.element.is_some()).count() < FEW
+    }
+
+    /// The drawings, with their numbers, as a picture to send. The texts are not in it.
+    pub fn board(&self) -> Option<Vec<u8>> {
+        let picture = self.picture.as_ref()?;
+        let all = self.controls.iter().enumerate().filter(|(_, control)| control.kind == DRAWING);
+        picture.board(&all.map(|(at, control)| (at, picture.in_picture(&control.place))).collect::<Vec<_>>())
+    }
+
+    /// Where the middle of a control is, from the corner of the window.
+    pub fn whereabouts(&self, control: &Control) -> (i32, i32) {
+        let place = self.picture.as_ref().map_or(control.place, |picture| picture.in_picture(&control.place));
+        let POINT { x, y } = sight::middle(&place);
+        (x, y)
+    }
+
     /// Works a control. With `only_select`, it is chosen but not opened, like one click on
     /// a file.
     pub fn click(&self, at: usize, only_select: bool) -> anyhow::Result<()> {
         let control = self.controls.get(at).context(t!("order.gone"))?;
-        let element = &control.element;
+        let Some(element) = &control.element else { return self.click_what_was_seen(control) };
         // SAFETY: COM calls on interfaces owned by this thread.
         let done = unsafe {
             let select = || {
@@ -427,12 +506,23 @@ impl Scene {
         }
     }
 
+    /// The page may have moved since: something else would be under the mouse.
+    fn click_what_was_seen(&self, control: &Control) -> anyhow::Result<()> {
+        show(self.window)?;
+        let (before, now) = (self.picture.as_ref(), Picture::of(self.window.hwnd()));
+        let same = before.zip(now).is_some_and(|(before, now)| {
+            before.still_shows(&now, &before.in_picture(&control.place))
+        });
+        if !same {
+            bail!(t!("order.moved"));
+        }
+        self.click_with_the_mouse(control)
+    }
+
     /// For the few that only know the mouse. It goes back where it was.
     fn click_with_the_mouse(&self, control: &Control) -> anyhow::Result<()> {
         show(self.window)?;
-        let place = control.place;
-        let at = POINT { x: (place.left + place.right) / 2, y: (place.top + place.bottom) / 2 };
-        self.at_that_point(at, &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP], 0)
+        self.at_that_point(sight::middle(&control.place), &[MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP], 0)
     }
 
     pub fn scroll(&self, down: bool) -> anyhow::Result<()> {
@@ -485,8 +575,14 @@ impl Scene {
     pub fn write(&self, into: Option<usize>, text: &str, config: &Config) -> anyhow::Result<bool> {
         self.take_the_keyboard()?;
         let field = into.map(|at| self.controls.get(at).context(t!("order.gone"))).transpose()?;
-        if let Some(field) = field {
-            field.take_focus()?;
+        match field {
+            Some(field) if field.element.is_none() => {
+                self.click_what_was_seen(field)?;
+                // Nothing tells when it has the cursor.
+                thread::sleep(UNSEEN);
+            }
+            Some(field) => field.take_focus()?,
+            None => {}
         }
         // A short line needs no clipboard, which takes half a second to give back.
         if text.contains(['\n', '\r']) || text.chars().count() > SHORT {
@@ -631,7 +727,7 @@ pub fn mouse() -> (i32, i32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::mpsc;
 
     use windows::Win32::Foundation::{LRESULT, WPARAM};
@@ -692,10 +788,11 @@ mod tests {
         }
     }
 
-    /// A real window with real controls, that never takes the focus.
-    #[test]
-    fn sees_the_controls_and_works_them() {
-        static CLICKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    static CLICKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// A real window with real controls, that never takes the focus: a class, a text and a
+    /// style each, one under the other. Their numbers start at 7.
+    pub fn with_window(controls: &'static [(&str, &str, u32)], run: impl FnOnce(Hwnd)) {
         unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             // The fields send some too, with a code: a click has none.
             if message == WM_COMMAND && w.0 >> 16 == 0 {
@@ -716,12 +813,12 @@ mod tests {
                 CreateWindowExW(WS_EX_NOACTIVATE, &class, &text, style, 0, y, 200, 30, parent, id, None, None).unwrap()
             };
             let window = make("notchvox-hands-test", "Essai", WS_POPUP | WS_VISIBLE, 0, None, 0);
-            let _ = SetWindowPos(window, None, 0, 0, 220, 200, SWP_NOMOVE | SWP_NOACTIVATE);
-            let child = WS_CHILD | WS_VISIBLE;
-            make("BUTTON", "Enregistrer", child, 0, Some(window), 7);
-            make("BUTTON", "Grisé", child | WS_DISABLED, 40, Some(window), 8);
-            make("EDIT", "bonjour", child, 80, Some(window), 9);
-            make("EDIT", "hunter2", child | WINDOW_STYLE(0x20), 120, Some(window), 10);
+            let height = 40 * controls.len() as i32 + 40;
+            let _ = SetWindowPos(window, None, 0, 0, 220, height, SWP_NOMOVE | SWP_NOACTIVATE);
+            for (at, (class, text, style)) in controls.iter().enumerate() {
+                let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(*style);
+                make(class, text, style, at as i32 * 40, Some(window), at as isize + 7);
+            }
             tx.send((window.0 as isize, GetCurrentThreadId())).unwrap();
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
@@ -730,30 +827,44 @@ mod tests {
             let _ = DestroyWindow(window);
         });
         let (window, thread) = rx.recv().unwrap();
-        let window = Hwnd::from_raw(HWND(window as *mut _));
-        {
-            let _turn = context::one_at_a_time();
-            let eyes = Eyes::open().unwrap();
-            let scene = eyes.look(window, &[]).unwrap();
-            let seen: Vec<_> = scene.controls.iter().map(|c| (c.kind, c.name.as_str())).collect();
-            // Neither the greyed one nor the password.
-            assert_eq!(seen.iter().filter(|(kind, _)| *kind == "button").collect::<Vec<_>>(), [&(
-                "button",
-                "Enregistrer"
-            )]);
-            assert_eq!(seen.iter().filter(|(kind, _)| *kind == "field").count(), 1, "{seen:?}");
-            let button = scene.controls.iter().position(|c| c.name == "Enregistrer").unwrap();
-            scene.click(button, false).unwrap();
-            // An app that must not be read is not.
-            let scene = eyes.look(window, std::slice::from_ref(&scene.app)).unwrap();
-            assert!(scene.private && scene.controls.is_empty());
-        }
-        let start = Instant::now();
-        while CLICKS.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(*CLICKS.lock().unwrap(), [7]);
+        run(Hwnd::from_raw(HWND(window as *mut _)));
         unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
         owner.join().unwrap();
+    }
+
+    #[test]
+    fn sees_the_controls_and_works_them() {
+        with_window(
+            &[
+                ("BUTTON", "Enregistrer", 0),
+                ("BUTTON", "Grisé", WS_DISABLED.0),
+                ("EDIT", "bonjour", 0),
+                // A password.
+                ("EDIT", "hunter2", 0x20),
+            ],
+            |window| {
+                {
+                    let _turn = context::one_at_a_time();
+                    let eyes = Eyes::open().unwrap();
+                    let scene = eyes.look(window, &[]).unwrap();
+                    let seen: Vec<_> = scene.controls.iter().map(|c| (c.kind, c.name.as_str())).collect();
+                    // Neither the greyed one nor the password.
+                    let buttons: Vec<_> = seen.iter().filter(|(kind, _)| *kind == "button").collect();
+                    assert_eq!(buttons, [&("button", "Enregistrer")]);
+                    assert_eq!(seen.iter().filter(|(kind, _)| *kind == "field").count(), 1, "{seen:?}");
+                    let button = scene.controls.iter().position(|c| c.name == "Enregistrer").unwrap();
+                    scene.click(button, false).unwrap();
+                    // An app that must not be read is not, nor seen.
+                    let mut scene = eyes.look(window, std::slice::from_ref(&scene.app)).unwrap();
+                    scene.see();
+                    assert!(scene.private && scene.controls.is_empty() && scene.board().is_none());
+                }
+                let start = Instant::now();
+                while CLICKS.lock().unwrap().is_empty() && start.elapsed() < Duration::from_secs(2) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(*CLICKS.lock().unwrap(), [7]);
+            },
+        );
     }
 }

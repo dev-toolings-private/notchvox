@@ -35,9 +35,23 @@ pub struct Line {
     pub name: &'static str,
 }
 
+/// What a model is given of the screen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub text: String,
+    /// A PNG: the drawings, when the user lets the model see them.
+    pub board: Option<Vec<u8>>,
+}
+
+impl From<&str> for Shown {
+    fn from(text: &str) -> Self {
+        Self { text: text.into(), board: None }
+    }
+}
+
 enum Say {
     Sound(Vec<i16>),
-    Ask { number: u32, known: String, goes_on: bool },
+    Ask { number: u32, known: Shown, goes_on: bool },
     NeverMind,
 }
 
@@ -52,12 +66,13 @@ pub struct Live {
 type Answer = anyhow::Result<(u32, String)>;
 
 impl Live {
-    /// Connects on its own thread: the user is already speaking.
-    pub fn open(line: Line, instructions: String) -> Self {
+    /// Connects on its own thread: the user is already speaking. `sees`: the model may ask
+    /// to look at the window.
+    pub fn open(line: Line, instructions: String, sees: bool) -> Self {
         let (say, said) = channel();
         let (tell, answers) = channel();
         thread::spawn(move || {
-            if let Err(err) = follow(&line, &instructions, &said, &tell) {
+            if let Err(err) = follow(&line, &instructions, sees, &said, &tell) {
                 let _ = tell.send(Err(err.context(t!("cloud.unreachable", name = line.name))));
             }
         });
@@ -70,16 +85,16 @@ impl Live {
     }
 
     /// After the last sound of an order: what to do? `known` is what is on the screen.
-    pub fn ask(&mut self, known: String) {
+    pub fn ask(&mut self, known: Shown) {
         self.question(known, false);
     }
 
     /// Its acts are done, and it wanted to see what they changed.
-    pub fn go_on(&mut self, known: String) {
+    pub fn go_on(&mut self, known: Shown) {
         self.question(known, true);
     }
 
-    fn question(&mut self, known: String, goes_on: bool) {
+    fn question(&mut self, known: Shown, goes_on: bool) {
         self.asked += 1;
         let _ = self.say.send(Say::Ask { number: self.asked, known, goes_on });
     }
@@ -108,11 +123,12 @@ type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 fn follow(
     line: &Line,
     instructions: &str,
+    sees: bool,
     said: &Receiver<Say>,
     tell: &Sender<Answer>,
 ) -> anyhow::Result<()> {
     let mut socket = connect(line)?;
-    send(&mut socket, &session(line.model, instructions))?;
+    send(&mut socket, &session(line.model, instructions, sees))?;
     // Questions not answered yet: answers come in that order, cancelled or not.
     let mut asked = VecDeque::new();
     let mut call: Option<String> = None;
@@ -139,7 +155,11 @@ fn follow(
                     if !goes_on {
                         send(&mut socket, &json!({ "type": "input_audio_buffer.commit" }))?;
                     }
-                    let content = json!([{ "type": "input_text", "text": known }]);
+                    let mut content = vec![json!({ "type": "input_text", "text": known.text })];
+                    content.extend(known.board.map(|png| {
+                        let url = format!("data:image/png;base64,{}", BASE64.encode(&png));
+                        json!({ "type": "input_image", "image_url": url, "detail": "high" })
+                    }));
                     let item = json!({ "type": "message", "role": "user", "content": content });
                     send(&mut socket, &json!({ "type": "conversation.item.create", "item": item }))?;
                     send(&mut socket, &json!({ "type": "response.create" }))?;
@@ -223,13 +243,15 @@ fn poll(socket: &mut Socket) -> anyhow::Result<Option<Value>> {
 }
 
 /// Text only, and we say when an order is over.
-fn session(model: &str, instructions: &str) -> Value {
+fn session(model: &str, instructions: &str, sees: bool) -> Value {
     let number = json!({ "type": "integer" });
-    let act = json!({
+    let mut acts = vec!["click", "select", "write", "press", "scroll", "open", "search"];
+    acts.extend(sees.then_some("look"));
+    let mut act = json!({
         "type": "object",
         "required": ["do"],
         "properties": {
-            "do": { "type": "string", "enum": ["click", "select", "write", "press", "scroll", "open", "search"] },
+            "do": { "type": "string", "enum": acts },
             "on": number,
             "into": number,
             "text": { "type": "string" },
@@ -238,6 +260,9 @@ fn session(model: &str, instructions: &str) -> Value {
             "app": { "type": "string" },
         },
     });
+    if sees {
+        act["properties"]["name"] = json!({ "type": "string" });
+    }
     let plan = json!({
         "type": "object",
         "required": ["acts"],
@@ -309,7 +334,7 @@ pub mod tests {
     #[test]
     fn the_screen_only_goes_with_the_question() {
         let (line, seen) = provider(vec![r#"{"acts":[],"done":false}"#, r#"{"acts":[],"done":true}"#]);
-        let mut live = Live::open(line, "Work.".into());
+        let mut live = Live::open(line, "Work.".into(), false);
         live.hear(vec![1, -1]);
         live.ask("0 button Envoyer".into());
         assert_eq!(answer(&live).unwrap(), r#"{"acts":[],"done":false}"#);
@@ -327,9 +352,24 @@ pub mod tests {
     }
 
     #[test]
+    fn the_drawings_go_beside_the_texts() {
+        let (line, seen) = provider(vec![r#"{"acts":[]}"#]);
+        let mut live = Live::open(line, String::new(), true);
+        live.ask(Shown { text: "3 (10,10) drawing".into(), board: Some(vec![1, 2, 3]) });
+        answer(&live).unwrap();
+        drop(live);
+        let seen = seen.join().unwrap();
+        let act = &seen[0]["session"]["tools"][0]["parameters"]["properties"]["acts"]["items"]["properties"];
+        assert!(act["do"]["enum"].as_array().unwrap().contains(&json!("look")) && act["name"].is_object());
+        let content = &seen[2]["item"]["content"];
+        assert_eq!(content[0]["text"], "3 (10,10) drawing");
+        assert_eq!(content[1]["image_url"], "data:image/png;base64,AQID");
+    }
+
+    #[test]
     fn a_question_taken_back_gets_no_answer() {
         let (line, _seen) = provider(vec!["first", "second"]);
-        let mut live = Live::open(line, String::new());
+        let mut live = Live::open(line, String::new(), false);
         live.ask("a".into());
         live.never_mind();
         live.ask("b".into());
@@ -341,7 +381,7 @@ pub mod tests {
     #[test]
     fn a_provider_that_is_away_is_an_error() {
         let line = Line { url: "ws://127.0.0.1:9/".into(), key: "secret".into(), model: "model", name: "Test" };
-        let err = answer(&Live::open(line, String::new())).unwrap_err();
+        let err = answer(&Live::open(line, String::new(), false)).unwrap_err();
         assert!(!format!("{err:#}").contains("secret"));
     }
 }

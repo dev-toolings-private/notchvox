@@ -703,7 +703,8 @@ fn health(agent: &ureq::Agent, base: &str) -> u8 {
 }
 
 /// Says that recording to `listener`, as a microphone would, and tells when its last word
-/// was really said.
+/// was really said. Without a provider, whatever is sent goes to a server of ours, that
+/// understands nothing.
 #[cfg(test)]
 pub fn say(sound: Vec<i16>, listener: &mut Listener, cloud: Option<&Cloud>) -> Instant {
     let last = sound.iter().rposition(|sample| sample.unsigned_abs() > 500).unwrap_or(0);
@@ -722,7 +723,11 @@ pub fn say(sound: Vec<i16>, listener: &mut Listener, cloud: Option<&Cloud>) -> I
     });
     let by = By { cloud, server_ready: false, to: None };
     let (events, mut log) = (channel().0, Dictation::default());
-    session(Mode::Order, by, &Config::default(), &Mutex::default(), from, &key, &events, &mut log, Some(listener))
+    let mut config = Config::default();
+    if cloud.is_none() {
+        config.server_url = tests::server(1, false).0;
+    }
+    session(Mode::Order, by, &config, &Mutex::default(), from, &key, &events, &mut log, Some(listener))
         .unwrap();
     start + Duration::from_secs_f64(last as f64 / f64::from(RATE))
 }
@@ -739,7 +744,7 @@ mod tests {
     /// A server for `connections` recordings. The first one drops after the
     /// first sound when `drop_first`. Returns what each `end` contained, with the
     /// `start` of its recording beside it.
-    fn server(connections: usize, drop_first: bool) -> (String, thread::JoinHandle<Vec<(usize, Value)>>) {
+    pub fn server(connections: usize, drop_first: bool) -> (String, thread::JoinHandle<Vec<(usize, Value)>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let handle = thread::spawn(move || {
@@ -960,7 +965,7 @@ mod tests {
     #[test]
     fn a_model_that_listens_needs_no_words() {
         let (line, _seen) = live::tests::provider(vec![r#"{"acts":[],"done":true}"#]);
-        let live = Live::open(line, String::new());
+        let live = Live::open(line, String::new(), false);
         let (heard, requests) = order(&[(5, true), (30, false)], vec![], Some(live));
         assert_eq!((heard.words, requests), (None, 0));
         assert_eq!(heard.plan.as_deref(), Some(r#"{"acts":[],"done":true}"#));
@@ -970,7 +975,7 @@ mod tests {
     #[test]
     fn a_model_that_fails_leaves_it_to_the_words() {
         let line = Line { url: "ws://127.0.0.1:9/".into(), key: "key".into(), model: "model", name: "Test" };
-        let live = Live::open(line, String::new());
+        let live = Live::open(line, String::new(), false);
         let (heard, _) = order(&[(5, true), (30, false)], vec![(200, r#"{"text":"Descends."}"#)], Some(live));
         assert_eq!((heard.words.as_deref(), heard.plan), (Some("Descends."), None));
     }

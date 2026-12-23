@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{Chunk, Resampler};
 use crate::ear::{Ear, Guess, Sentences};
-use crate::live::{self, Live};
+use crate::live::{self, Live, Shown};
 use crate::{journal, t};
 
 /// Words said without a break still have holes: under this, nothing is over.
@@ -29,7 +29,7 @@ const LONGEST: Duration = Duration::from_secs(6);
 pub struct Known {
     pub sentences: Sentences,
     /// For the model. `None`: this must not leave the PC.
-    pub screen: Option<String>,
+    pub screen: Option<Shown>,
 }
 
 /// An order, as far as it was understood.
@@ -45,7 +45,7 @@ pub struct Heard {
 
 pub struct Listener {
     known: Receiver<Known>,
-    screen: Option<String>,
+    screen: Option<Shown>,
     ready: bool,
     ear: Option<Ear>,
     live: Option<Live>,
@@ -89,22 +89,23 @@ impl Listener {
             let finer = self.finer.get_or_insert_with(|| Resampler::new(chunk.rate, live::RATE));
             live.hear(finer.push(&chunk.samples));
         }
-        if !self.ready {
-            match self.known.try_recv() {
-                Ok(known) => {
-                    if let Some(ear) = &self.ear {
-                        ear.expect(known.sentences);
-                    }
-                    self.screen = known.screen;
-                    self.ready = true;
+        match self.known.try_recv() {
+            // Twice at most: the names, then with the texts in sight.
+            Ok(known) => {
+                if let Some(ear) = &self.ear {
+                    ear.expect(known.sentences);
                 }
-                Err(TryRecvError::Empty) => {}
-                // The window could not be read, and that was told.
-                Err(TryRecvError::Disconnected) => (self.ready, self.ear, self.live) = (true, None, None),
+                self.screen = known.screen;
+                self.ready = true;
+                if self.screen.is_none() {
+                    self.live = None;
+                }
             }
-            if self.ready && self.screen.is_none() {
-                self.live = None;
+            // The window could not be read, and that was told.
+            Err(TryRecvError::Disconnected) if !self.ready => {
+                (self.ready, self.ear, self.live) = (true, None, None);
             }
+            Err(_) => {}
         }
         if !self.ready || said < WORD {
             return false;

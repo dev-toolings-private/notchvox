@@ -4808,6 +4808,7 @@ dependencies = [
  "data-encoding",
  "global-hotkey",
  "gpui-kit",
+ "png",
  "raw-window-handle",
  "rusqlite",
  "serde",

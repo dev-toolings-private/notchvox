@@ -1822,6 +1822,12 @@ impl Island {
         on.then(|| (t!("order.shortcut"), self.order.map(|(_, keys)| keys)))
     }
 
+    /// May the model that understands orders also get what the window shows?
+    pub fn set_sees(&mut self, on: bool) {
+        self.voice.edit(|config| config.control_sees = on);
+        self.remember("control_sees", on);
+    }
+
     /// Works at once: the shortcut is taken, or given back to the other apps.
     pub fn set_orders(&mut self, on: bool, cx: &mut Context<Self>) {
         let control = if on { "model" } else { "off" };

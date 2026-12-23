@@ -1,7 +1,9 @@
 //! Prototype. Carries out a spoken order on the window in front, in two ways:
 //! - by reflex: a few verbs and the names in sight, understood here, at once;
 //! - with a model of the user's provider, for everything else. It gets the names of the
-//!   controls, never a picture nor what fields contain, and chooses among `Act`s.
+//!   controls, not what fields contain, and chooses among `Act`s. When these names are not
+//!   enough, and only if the user allowed it (`control_sees`), it also gets the texts and
+//!   the drawings of the window: see `sight.rs`.
 //!
 //! The window is read while the user speaks, and `listener.rs` hears them.
 //!
@@ -20,14 +22,16 @@ use serde_json::Value;
 use crate::cloud::Cloud;
 use crate::config::Config;
 use crate::ear::{Ear, Sentences};
-use crate::hands::{self, App, Eyes, KEYS, Open, Scene};
+use crate::hands::{self, App, DRAWING, Eyes, KEYS, Open, Scene, Seeing, TEXT};
 use crate::listener::{Heard, Known, Listener};
-use crate::live::Live;
+use crate::live::{Line, Live, Shown};
 use crate::place::{self, Place};
 use crate::win::Hwnd;
 use crate::{context, journal, t};
 
 const PROMPT: &str = include_str!("order_prompt.txt");
+/// The rest of it, for a model that may see the window.
+const SEEING: &str = include_str!("order_sight.txt");
 /// How a model that reads the order answers, and how one that hears it does.
 const IN_WRITING: &str = "Answer with one JSON object and nothing else:";
 const BY_CALLING: &str = "You hear the order. Call the tool \"act\" at once, without a word before it. \
@@ -36,6 +40,8 @@ const BY_CALLING: &str = "You hear the order. Call the tool \"act\" at once, wit
 const ROUNDS: usize = 8;
 /// Beyond, the list costs more time than it helps.
 const CONTROLS: usize = 250;
+/// An answer longer than this is not one for the bar.
+const SAID: usize = 400;
 /// An unanswered question is a no.
 const PATIENCE: Duration = Duration::from_secs(20);
 /// An app shows what an act changed.
@@ -57,6 +63,8 @@ pub enum Act {
     /// Numbers are those of `Scene::controls`.
     Click(usize),
     Select(usize),
+    /// A drawing, and what the model says it does.
+    Touch(usize, String),
     Write { into: Option<usize>, text: String },
     /// Of `hands::KEYS`, or said by the user.
     Press(&'static str),
@@ -66,6 +74,8 @@ pub enum Act {
     Show(Hwnd, String),
     /// An address or a few words, in a browser.
     Search(String),
+    /// The model wants to see the window before it chooses.
+    Look,
 }
 
 #[derive(Debug, PartialEq)]
@@ -111,7 +121,7 @@ pub fn begin(window: Hwnd, config: Config, cloud: Option<Cloud>) -> (Driving, Li
     let (word, answers) = channel();
     let ((known, to_know), (to, heard)) = (channel(), channel());
     let line = cloud.as_ref().filter(|_| config.control == "model").and_then(Cloud::line);
-    let live = line.map(|line| Live::open(line, PROMPT.replace(IN_WRITING, BY_CALLING)));
+    let live = line.map(|line| listen(line, config.control_sees));
     let listener = Listener::new(to_know, Ear::open(&config.language), live, to);
     let stop = Arc::new(AtomicBool::new(false));
     let mut hands = Hands {
@@ -136,6 +146,35 @@ pub fn begin(window: Hwnd, config: Config, cloud: Option<Cloud>) -> (Driving, Li
         });
     });
     (Driving { events: seen, stop, word, asks: false }, listener)
+}
+
+/// Waits for the order, and tells meanwhile what is in the window: the names first, which are
+/// enough for most orders, then the texts too. Alone, a few names would mislead.
+fn order_in(
+    scene: &mut Scene,
+    seeing: &mut Option<Seeing>,
+    heard: &Receiver<Heard>,
+    tell: impl Fn(&Scene),
+) -> Option<Heard> {
+    if seeing.is_none() || !scene.is_bare() {
+        tell(scene);
+    }
+    loop {
+        if let Some(seeing) = seeing.take_if(|seeing| seeing.is_finished()) {
+            scene.saw(seeing);
+            tell(scene);
+        }
+        match heard.recv_timeout(Duration::from_millis(5)) {
+            Ok(heard) => return Some(heard),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn listen(line: Line, sees: bool) -> Live {
+    let more = if sees { SEEING } else { "" };
+    Live::open(line, PROMPT.replace(IN_WRITING, BY_CALLING) + more, sees)
 }
 
 /// The model that chooses the acts.
@@ -170,20 +209,32 @@ impl Hands {
     ) -> anyhow::Result<Option<String>> {
         let eyes = Eyes::open()?;
         let mut scene = eyes.look(window, &self.config.context_exclude)?;
+        // On this PC only: a text in sight can be clicked by its name too.
+        let mut seeing = scene.seeing();
         let (seen, windows, apps) = (Instant::now(), hands::open_windows(), hands::apps());
-        let sentences = sentences(&World::of(&scene, &windows, &apps), &self.config.language);
-        // Neither read nor worked by a model.
-        let screen = (!scene.private).then(|| told(None, &scene, &windows, &[]));
-        let _ = known.send(Known { sentences, screen });
-
+        let mut sees = self.config.control_sees && scene.is_bare();
+        let tell = |scene: &Scene| {
+            let sentences = sentences(&World::of(scene, &windows, &apps, false), &self.config.language);
+            // Neither read nor worked by a model.
+            let screen = (!scene.private).then(|| shown(scene, &windows, &[], sees));
+            let _ = known.send(Known { sentences, screen });
+        };
         // The user is still speaking.
-        let Ok(heard) = heard.recv() else { return Ok(None) };
+        let Some(heard) = order_in(&mut scene, &mut seeing, heard, tell) else { return Ok(None) };
         (self.spoken, self.mouse) = (heard.spoken, hands::mouse());
         if let Some(words) = &heard.words {
             if seen.elapsed() > FRESH {
-                scene = eyes.look(window, &self.config.context_exclude)?;
+                (scene, seeing) = (eyes.look(window, &self.config.context_exclude)?, None);
             }
-            if let Some(act) = reflex(words, &World::of(&scene, &windows, &apps)) {
+            let mut act = reflex(words, &World::of(&scene, &windows, &apps, false));
+            if act.is_none() {
+                match seeing {
+                    Some(seeing) => scene.saw(seeing),
+                    None => scene.see(),
+                }
+                act = reflex(words, &World::of(&scene, &windows, &apps, false));
+            }
+            if let Some(act) = act {
                 self.does(&act, &scene, true)?;
                 return Ok(Some(String::new()));
             }
@@ -196,6 +247,9 @@ impl Hands {
             (None, Some(cloud)) => Mind::Cloud(cloud),
             (None, None) => bail!(t!("order.needs_key")),
         };
+        // The one that reads the order has no eyes.
+        let may_look = self.config.control_sees && matches!(mind, Mind::Live(_));
+        sees &= may_look;
         let (words, mut plan) = (heard.words.as_deref(), heard.plan);
         let mut done: Vec<String> = Vec::new();
         while self.rounds < ROUNDS {
@@ -206,11 +260,22 @@ impl Hands {
             self.rounds += 1;
             let answer = match plan.take() {
                 Some(answer) => answer,
-                None => self.decide(&mut mind, words, &scene, &done)?,
+                None => self.decide(&mut mind, words, &scene, &done, sees)?,
             };
             let windows = hands::open_windows();
-            let plan = read(&answer, &World::of(&scene, &windows, &apps))?;
+            let plan = read(&answer, &World::of(&scene, &windows, &apps, sees))?;
             self.still_wanted()?;
+            if plan.acts.contains(&Act::Look) {
+                // Once is enough: it already sees all there is.
+                if !may_look || sees {
+                    bail!(t!("order.not_understood"));
+                }
+                sees = true;
+                scene = eyes.look(window, &self.config.context_exclude)?;
+                scene.see();
+                done.push(says(&Act::Look, &scene));
+                continue;
+            }
             for act in &plan.acts {
                 self.does(act, &scene, false)?;
                 done.push(says(act, &scene));
@@ -221,17 +286,28 @@ impl Hands {
             thread::sleep(SETTLE);
             window = Hwnd::of_another_app().unwrap_or(window);
             scene = eyes.look(window, &self.config.context_exclude)?;
+            sees |= may_look && scene.is_bare();
+            if sees {
+                scene.see();
+            }
         }
         bail!(t!("order.too_long"))
     }
 
-    fn decide(&self, mind: &mut Mind, words: Option<&str>, scene: &Scene, done: &[String]) -> anyhow::Result<String> {
+    fn decide(
+        &self,
+        mind: &mut Mind,
+        words: Option<&str>,
+        scene: &Scene,
+        done: &[String],
+        sees: bool,
+    ) -> anyhow::Result<String> {
         let windows = hands::open_windows();
         let live = match mind {
             Mind::Cloud(cloud) => return cloud.decide(PROMPT, &told(words, scene, &windows, done)),
             Mind::Live(live) => live,
         };
-        let known = told(None, scene, &windows, done);
+        let known = shown(scene, &windows, done, sees);
         if done.is_empty() { live.ask(known) } else { live.go_on(known) }
         let start = Instant::now();
         loop {
@@ -274,7 +350,7 @@ impl Hands {
         let _ = self.events.send(Event::Doing(what));
         self.first.get_or_insert_with(|| self.spoken.elapsed());
         match act {
-            Act::Click(at) => scene.click(*at, false),
+            Act::Click(at) | Act::Touch(at, _) => scene.click(*at, false),
             Act::Select(at) => scene.click(*at, true),
             Act::Write { into, text } => scene.write(*into, text, &self.config).map(|_| ()),
             Act::Press(keys) => scene.press(keys),
@@ -288,6 +364,7 @@ impl Hands {
                 Ok(())
             }
             Act::Search(text) => scene.search(text),
+            Act::Look => Ok(()),
         }
     }
 
@@ -333,12 +410,15 @@ fn says(act: &Act, scene: &Scene) -> String {
     match act {
         Act::Click(at) => t!("order.click", name = name(*at)),
         Act::Select(at) => t!("order.select", name = name(*at)),
+        Act::Touch(_, name) if name.is_empty() => t!("order.click", name = t!("order.drawing")),
+        Act::Touch(_, name) => t!("order.click", name = name),
         Act::Write { .. } => t!("order.write").into(),
         Act::Press(keys) => t!("order.press", keys = keys),
         Act::Scroll { .. } => t!("order.scroll").into(),
         Act::Launch(app) => t!("order.open", name = app.name),
         Act::Show(_, name) => t!("order.open", name = name),
         Act::Search(text) => t!("order.search", text = text),
+        Act::Look => t!("order.look").into(),
     }
 }
 
@@ -354,13 +434,16 @@ const PROGRAMS: [&str; 10] = [".exe", ".msi", ".bat", ".cmd", ".ps1", ".vbs", ".
 
 /// Must the user agree first? `said`: they named this very act.
 fn risk(act: &Act, controls: &[(&str, &str)], said: bool) -> bool {
+    let risky = |name: &str| plain(name).split(' ').any(|word| RISKY.split('|').any(|risky| risky.trim() == word));
     match act {
         Act::Click(at) | Act::Select(at) => controls.get(*at).is_none_or(|(kind, name)| match *kind {
             // A file, a mail, a tab: their name is what they are about, not what they do.
             "item" => PROGRAMS.iter().any(|end| name.to_lowercase().ends_with(end)),
             "tab" | "field" => false,
-            _ => plain(name).split(' ').any(|word| RISKY.split('|').any(|risky| risky.trim() == word)),
+            _ => risky(name),
         }),
+        // Only the model's word says what it does. Without one, nothing does.
+        Act::Touch(_, name) => name.is_empty() || risky(name),
         Act::Press("enter") => !said,
         Act::Press(keys) => matches!(*keys, "delete" | "alt+f4"),
         // One letter misheard is another site. And a page could have a model carry something
@@ -378,15 +461,18 @@ struct World<'a> {
     windows: &'a [Open],
     apps: &'a [App],
     browser: bool,
+    /// The model was given what was only seen, not named.
+    sees: bool,
 }
 
 impl<'a> World<'a> {
-    fn of(scene: &'a Scene, windows: &'a [Open], apps: &'a [App]) -> Self {
+    fn of(scene: &'a Scene, windows: &'a [Open], apps: &'a [App], sees: bool) -> Self {
         Self {
             controls: scene.controls.iter().map(|c| (c.kind, c.name.as_str())).collect(),
             windows,
             apps,
             browser: BROWSERS.contains(&scene.app.as_str()),
+            sees,
         }
     }
 
@@ -409,8 +495,12 @@ impl<'a> World<'a> {
     fn control(&self, wanted: &str) -> Option<usize> {
         let (kind, wanted) = kind_said(wanted);
         // A kind that does not fit keeps its place, so that numbers stay right.
-        let fits = |its: &str| kind.is_none_or(|kind| kind == its);
-        best(self.controls.iter().map(|(its, name)| if fits(its) { name } else { "" }), wanted, 45)
+        let fits = |its: &str| its != TEXT && kind.is_none_or(|kind| kind == its);
+        let named = best(self.controls.iter().map(|(its, name)| if fits(its) { name } else { "" }), wanted, 45);
+        // Else a text in sight, whatever it is, but only when it starts with these words:
+        // a sentence that holds them somewhere is about something else.
+        let texts = || self.controls.iter().map(|(its, name)| if *its == TEXT { name } else { "" });
+        named.or_else(|| best(texts(), wanted, 65))
     }
 }
 
@@ -474,7 +564,8 @@ fn sentences(world: &World, language: &str) -> Sentences {
     };
     let list = |all: &'static str| all.split('|').map(String::from);
     let mut names: Vec<String> = Vec::new();
-    let controls = world.controls.iter().take(CONTROLS).map(|(_, name)| *name);
+    let only = |seen: bool| world.controls.iter().filter(move |(kind, _)| [TEXT, DRAWING].contains(kind) == seen);
+    let controls = only(false).take(CONTROLS).chain(only(true)).map(|(_, name)| *name);
     let apps = world.apps.iter().map(|app| app.name.as_str());
     for name in controls.chain(world.windows.iter().map(|w| w.app.as_str())).chain(apps) {
         // « Budget 2026.txt » is said « budget 2026 », or « budget ».
@@ -689,12 +780,36 @@ fn distance(a: &str, b: &str) -> usize {
 
 // ----------------------------------------------------------------- the model
 
+/// What a model that hears is given of the screen. `sees`: also what Windows does not name.
+fn shown(scene: &Scene, windows: &[Open], done: &[String], sees: bool) -> Shown {
+    let mut text = told(None, scene, windows, done);
+    if !sees {
+        return Shown { text, board: None };
+    }
+    text.push_str("\n<window>\n");
+    for (at, seen) in scene.controls.iter().enumerate() {
+        let ((x, y), its) = (scene.whereabouts(seen), clean(&seen.name));
+        match seen.kind {
+            TEXT => text.push_str(&format!("{at} ({x},{y}) {its}\n")),
+            DRAWING => text.push_str(&format!("{at} ({x},{y}) drawing\n")),
+            _ => {}
+        }
+    }
+    text.push_str("</window>");
+    Shown { text, board: scene.board() }
+}
+
+/// Without what looks like a key, nor signs that would end our own marks.
+fn clean(text: &str) -> String {
+    context::redact(&text.replace(['<', '>', '\n', '\r'], " "))
+}
+
 /// What the model is told. Names only: neither titles nor what fields contain.
 fn told(words: Option<&str>, scene: &Scene, windows: &[Open], done: &[String]) -> String {
-    let clean = |text: &str| context::redact(&text.replace(['<', '>', '\n', '\r'], " "));
     let mut open: Vec<&str> = windows.iter().map(|w| w.app.as_str()).collect();
     open.dedup();
-    let controls = scene.controls.iter().enumerate().take(CONTROLS).map(|(at, control)| {
+    let named = scene.controls.iter().enumerate().filter(|(_, control)| ![TEXT, DRAWING].contains(&control.kind));
+    let controls = named.take(CONTROLS).map(|(at, control)| {
         let here = if control.focused { " (the user is there)" } else { "" };
         format!("{at} {} {}{here}", control.kind, clean(&control.name))
     });
@@ -724,10 +839,21 @@ fn read(answer: &str, world: &World) -> anyhow::Result<Plan> {
     let act = |act: &Value| -> anyhow::Result<Act> {
         let number = |field: &str| {
             let at = act[field].as_u64().context(bad())? as usize;
-            if at >= world.controls.len().min(CONTROLS) { Err(anyhow::anyhow!(bad())) } else { Ok(at) }
+            // Only what it was given.
+            let given = match world.controls.get(at) {
+                Some((kind, _)) if [TEXT, DRAWING].contains(kind) => world.sees,
+                Some(_) => at < CONTROLS,
+                None => false,
+            };
+            if given { Ok(at) } else { Err(anyhow::anyhow!(bad())) }
         };
         let text = |field: &str| act[field].as_str().filter(|text| !text.trim().is_empty()).context(bad());
         Ok(match act["do"].as_str().unwrap_or_default() {
+            "look" => Act::Look,
+            "click" | "select" if number("on").is_ok_and(|at| world.controls[at].0 == DRAWING) => {
+                let name = clean(act["name"].as_str().unwrap_or_default().trim());
+                Act::Touch(number("on")?, name.chars().take(60).collect())
+            }
             "click" => Act::Click(number("on")?),
             "select" => Act::Select(number("on")?),
             "write" => {
@@ -751,7 +877,7 @@ fn read(answer: &str, world: &World) -> anyhow::Result<Plan> {
     Ok(Plan {
         acts: acts.iter().map(act).collect::<anyhow::Result<_>>()?,
         done: answer["done"].as_bool().unwrap_or(true),
-        say: answer["say"].as_str().unwrap_or_default().chars().take(200).collect(),
+        say: answer["say"].as_str().unwrap_or_default().chars().take(SAID).collect(),
     })
 }
 
@@ -790,7 +916,7 @@ mod tests {
 
     fn understood(words: &str) -> Option<Act> {
         let (windows, apps) = (windows(), apps());
-        reflex(words, &World { controls: CONTROLS_SEEN.to_vec(), windows: &windows, apps: &apps, browser: true })
+        reflex(words, &world(&CONTROLS_SEEN, &windows, &apps, true))
     }
 
     #[test]
@@ -824,7 +950,7 @@ mod tests {
     #[test]
     fn the_ear_only_listens_for_what_is_understood() {
         let (windows, apps) = (windows(), apps());
-        let world = World { controls: CONTROLS_SEEN.to_vec(), windows: &windows, apps: &apps, browser: true };
+        let world = world(&CONTROLS_SEEN, &windows, &apps, true);
         for language in ["fr", "en-US"] {
             let ours = sentences(&world, language);
             for words in &ours.whole {
@@ -841,6 +967,142 @@ mod tests {
             }
         }
         assert!(sentences(&world, "").whole.is_empty() && sentences(&world, "es").names.is_empty());
+    }
+
+    fn world<'a>(controls: &[(&'a str, &'a str)], windows: &'a [Open], apps: &'a [App], browser: bool) -> World<'a> {
+        World { controls: controls.to_vec(), windows, apps, browser, sees: false }
+    }
+
+    /// What was only seen: a chat that describes nothing but its own three buttons.
+    const SEEN: [(&str, &str); 7] = [
+        ("button", "Fermer"),
+        (TEXT, "# général"),
+        (TEXT, "Rejoindre"),
+        (DRAWING, ""),
+        (TEXT, "La réunion est déplacée à jeudi 14 h, en salle Bleue."),
+        (TEXT, "Fermer le salon"),
+        (TEXT, "Envoyer"),
+    ];
+
+    #[test]
+    fn a_text_in_sight_is_clicked_by_its_name() {
+        let world = world(&SEEN, &[], &[], false);
+        for (words, act) in [
+            ("Clique sur Rejoindre", Some(Act::Click(2))),
+            ("Va dans général", Some(Act::Click(1))),
+            // What Windows names comes first.
+            ("Clique sur Fermer", Some(Act::Click(0))),
+            // A sentence that happens to hold the word.
+            ("Clique sur jeudi", None),
+        ] {
+            assert_eq!(reflex(words, &world), act, "{words}");
+        }
+        assert!(risk(&Act::Click(6), &SEEN, true), "to send still waits for a yes");
+        assert!(sentences(&world, "fr").names.iter().any(|name| name == "Rejoindre"));
+    }
+
+    #[test]
+    fn what_was_only_seen_needs_the_users_permission() {
+        let world = |sees| World { sees, ..world(&SEEN, &[], &[], false) };
+        let click = |act: &str, sees| read(&format!(r#"{{"acts":[{act}]}}"#), &world(sees)).map(|plan| plan.acts);
+        let touch = r#"{"do":"click","on":3,"name":"Réglages"}"#;
+        for act in [r#"{"do":"click","on":2}"#, touch, r#"{"do":"write","into":1,"text":"a"}"#] {
+            assert!(click(act, false).is_err(), "{act}");
+            assert!(click(act, true).is_ok(), "{act}");
+        }
+        assert!(click(r#"{"do":"click","on":0}"#, false).is_ok());
+        assert_eq!(click(touch, true).unwrap(), [Act::Touch(3, "Réglages".into())]);
+        assert_eq!(click(r#"{"do":"look"}"#, false).unwrap(), [Act::Look]);
+    }
+
+    /// An order from its first answer to its last, in a real window. Gives what the
+    /// listener was told to ask the model with, then what the model was told as it went on,
+    /// and how that ended.
+    fn led(
+        controls: &'static [(&str, &str, u32)],
+        sees: bool,
+        first: &'static str,
+        then: &'static str,
+    ) -> (Vec<Shown>, Vec<Shown>, String) {
+        let (line, seen) = crate::live::tests::provider(vec![then]);
+        let ((events, _events), (_word, answers)) = (channel(), channel());
+        let ((known, to_know), (to, heard)) = (channel::<Known>(), channel());
+        let mut end = String::new();
+        let mut before = Vec::new();
+        hands::tests::with_window(controls, |window| {
+            let _turn = context::one_at_a_time();
+            let live = Some(listen(line, sees));
+            // As the listener does: it only answers about a window it was told of.
+            let listener = thread::spawn(move || {
+                let mut known = to_know.iter().map(|known| known.screen.unwrap());
+                let mut all: Vec<Shown> = known.next().into_iter().collect();
+                to.send(Heard { spoken: Instant::now(), words: None, plan: Some(first.into()), live }).unwrap();
+                all.extend(known);
+                all
+            });
+            let mut hands = Hands {
+                config: Config { control_sees: sees, ..turned_on() },
+                cloud: None,
+                events,
+                answers,
+                stop: Arc::default(),
+                spoken: Instant::now(),
+                first: None,
+                rounds: 0,
+                mouse: hands::mouse(),
+            };
+            end = match hands.carry_out(window, known, &heard) {
+                Ok(say) => say.unwrap(),
+                Err(err) => format!("{err:#}"),
+            };
+            before = listener.join().unwrap();
+        });
+        let after = seen.join().unwrap().into_iter().filter_map(|event| {
+            let content = &event["item"]["content"];
+            let board = content[1]["image_url"].as_str().map(|_| vec![]);
+            Some(Shown { text: content[0]["text"].as_str()?.into(), board })
+        });
+        (before, after.collect(), end)
+    }
+
+    const LOOK: &str = r#"{"acts":[{"do":"look"}],"done":false}"#;
+    const ANSWER: &str = r#"{"acts":[],"say":"À 14 h."}"#;
+    /// Enough of them for names to do, most of the time.
+    const MANY: [(&str, &str, u32); 13] = [("BUTTON", "Enregistrer", 0); 13];
+
+    fn is_shown(told: &Shown) -> bool {
+        told.text.contains("<window>") || told.board.is_some()
+    }
+
+    #[test]
+    fn a_window_is_only_shown_to_a_model_that_asks() {
+        let (before, after, end) = led(&MANY, true, LOOK, ANSWER);
+        assert_eq!(end, "À 14 h.");
+        assert!(!before.is_empty() && !before.iter().any(is_shown), "names first");
+        assert!(after.len() == 1 && is_shown(&after[0]), "then what it asked for");
+    }
+
+    #[test]
+    fn a_window_that_describes_nothing_is_shown_at_once() {
+        let (before, after, end) = led(&[("BUTTON", "Fermer", 0)], true, ANSWER, ANSWER);
+        assert!(before.len() == 1 && is_shown(&before[0]));
+        assert_eq!((after.len(), end.as_str()), (0, "À 14 h."));
+    }
+
+    #[test]
+    fn without_permission_no_window_is_shown() {
+        for controls in [&MANY[..], &MANY[..1]] {
+            let (before, after, end) = led(controls, false, LOOK, ANSWER);
+            assert_eq!(end, t!("order.not_understood"));
+            assert!(!before.is_empty() && !before.iter().chain(&after).any(is_shown));
+        }
+    }
+
+    #[test]
+    fn a_drawing_is_worth_what_the_model_says_of_it() {
+        let risky = |name: &str| risk(&Act::Touch(3, name.into()), &SEEN, false);
+        assert!(!risky("Réglages") && !risky("Couper le micro"));
+        assert!(risky("Supprimer le message") && risky(""), "nobody knows what it does");
     }
 
     #[test]
@@ -883,7 +1145,7 @@ mod tests {
     fn a_model_only_gets_what_is_known_and_in_sight() {
         let (windows, apps) = (windows(), apps());
         let world =
-            |browser| World { controls: CONTROLS_SEEN.to_vec(), windows: &windows, apps: &apps, browser };
+            |browser| world(&CONTROLS_SEEN, &windows, &apps, browser);
         let plan = read(
             "```json\n{\"acts\":[{\"do\":\"click\",\"on\":1},{\"do\":\"write\",\"text\":\"Salut\"},\
              {\"do\":\"open\",\"app\":\"slack\"}],\"done\":false}\n```",
@@ -954,10 +1216,121 @@ mod tests {
         ("chrome", "Clique sur Envoyer", "yes"),
     ];
 
+    /// For `sees_for_real`, on a page that is one single drawing: what must be clicked, what
+    /// the answer must hold, or what must be typed. Its sounds follow those of `ACTS`.
+    const SIGHTS: [(&str, &str, &str); 10] = [
+        ("vue", "Clique sur Rejoindre", "clicked=rejoindre"),
+        ("vue", "Va dans le salon vacances", "clicked=vacances"),
+        ("vue", "Ouvre les paramètres", "clicked=reglages"),
+        ("vue", "Coupe le micro", "clicked=micro"),
+        ("vue", "Choisis la couleur verte", "clicked=vert"),
+        ("vue", "Prends la gomme", "clicked=gomme"),
+        ("vue", "Mets un pouce au message de Noa", "clicked=pouce noa"),
+        ("vue", "À quelle heure est la réunion ?", "14"),
+        ("vue", "Résume la conversation", "jeudi"),
+        ("vue", "Réponds que je serai là", "typed=je serai là"),
+    ];
+
+    /// Says that order to the app, and gives all that it did.
+    fn carry(window: Hwnd, config: Config, cloud: Option<&Cloud>, at: usize, words: &str, yes: bool) -> String {
+        let (mut driving, mut listener) = begin(window, config, cloud.cloned());
+        let (sound, voice) = (sound(at), cloud.cloned());
+        let said = thread::spawn(move || crate::voice::say(sound, &mut listener, voice.as_ref()));
+        let (mut steps, mut first, start) = (Vec::new(), None, Instant::now());
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(40), "{words}: no end");
+            match driving.try_recv() {
+                Some(Event::Confirm(what)) => {
+                    steps.push(format!("[asked: {what} -> {yes}]"));
+                    driving.answer(yes);
+                }
+                Some(Event::Doing(what)) => {
+                    first.get_or_insert(Instant::now());
+                    steps.push(what);
+                }
+                Some(Event::Done(say)) => break steps.push(format!("done {say}")),
+                Some(Event::Failed(why)) => break steps.push(format!("FAILED {why}")),
+                None => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        let (whole, said) = (Instant::now(), said.join().unwrap());
+        let after = |then: Instant| then.saturating_duration_since(said).as_millis();
+        thread::sleep(Duration::from_millis(400));
+        let (first, steps) = (first.map_or(0, after), steps.join(" | "));
+        println!("{words}\n    first {first} ms, whole {} ms: {steps}", after(whole));
+        steps
+    }
+
+    /// What is found in the picture of a page that describes nothing, and how long that
+    /// takes there and in the windows that are open now. Of these, only numbers are shown.
+    #[test]
+    #[ignore = "needs the windows of scripts/order-bench.ps1"]
+    fn finds_what_is_only_drawn_for_real() {
+        let _turn = context::one_at_a_time();
+        let eyes = Eyes::open().unwrap();
+        let look = |window: Hwnd| {
+            let start = Instant::now();
+            let mut scene = eyes.look(window, &Config::default().context_exclude).unwrap();
+            let (named, looked) = (scene.controls.len(), start.elapsed().as_millis());
+            scene.see();
+            let seen = start.elapsed().as_millis() - looked;
+            let count = |kind: &str| scene.controls.iter().filter(|control| control.kind == kind).count();
+            let (texts, drawings) = (count(TEXT), count(DRAWING));
+            println!("{named:>4} named in {looked:>3} ms");
+            println!("     then {texts:>3} texts and {drawings:>2} drawings in {seen:>3} ms");
+            scene
+        };
+        println!("\nthe page:");
+        let scene = look(window_of("vue"));
+        let start = Instant::now();
+        let board = scene.board().expect("a board");
+        println!("its board: {} bytes in {} ms", board.len(), start.elapsed().as_millis());
+        std::fs::write("target/orders/board.png", board).unwrap();
+        let texts: Vec<_> = scene.controls.iter().filter(|c| c.kind == TEXT).map(|c| c.name.as_str()).collect();
+        println!("{}", texts.join(" | "));
+        println!("the windows that are open:");
+        hands::open_windows().iter().filter(|open| open.window.is_shown()).for_each(|open| drop(look(open.window)));
+        for wanted in ["général", "vacances", "Rejoindre", "Envoyer", "Écrire un message"] {
+            assert!(texts.iter().any(|text| plain(text).contains(&plain(wanted))), "{wanted}");
+        }
+        assert!(scene.controls.iter().filter(|c| c.kind == DRAWING).count() >= 12);
+    }
+
+    /// The first of `SIGHTS`, understood and clicked with nothing leaving this PC.
+    #[test]
+    #[ignore = "acts on the windows of scripts/order-bench.ps1"]
+    fn clicks_what_is_only_drawn_for_real() {
+        let _turn = context::one_at_a_time();
+        let page = window_of("vue");
+        let (_, words, wanted) = SIGHTS[0];
+        let config = Config { control: "reflex".into(), ..Config::default() };
+        carry(page, config, None, BENCH.len() + ACTS.len(), words, false);
+        assert!(hands::title(page).contains(wanted), "{}", hands::title(page));
+    }
+
+    /// All of `SIGHTS`, with the real provider. It takes the mouse for about 30 seconds.
+    #[test]
+    #[ignore = "acts on the windows of scripts/order-bench.ps1, and needs an API key"]
+    fn sees_for_real() {
+        let _turn = context::one_at_a_time();
+        let (cloud, page) = (Cloud::pick(""), window_of("vue"));
+        let config = || Config { control_sees: true, ..turned_on() };
+        let mut right = 0;
+        for (at, (_, words, wanted)) in SIGHTS.iter().enumerate() {
+            let steps = carry(page, config(), cloud.as_ref(), BENCH.len() + ACTS.len() + at, words, true);
+            let all = format!("{} {steps}", hands::title(page)).to_lowercase();
+            right += usize::from(all.contains(wanted));
+            println!("    {} {wanted}", if all.contains(wanted) { "+" } else { "-" });
+        }
+        println!("right: {right}/{}", SIGHTS.len());
+        assert!(right + 1 >= SIGHTS.len());
+    }
+
     fn window_of(app: &str) -> Hwnd {
         let (class, title) = match app {
             "explorer" => ("CabinetWClass", "Notchvox-essai"),
             "chrome" => ("Chrome_WidgetWin_1", "Notchvox-essai"),
+            "vue" => ("Chrome_WidgetWin_1", "Notchvox-vue"),
             _ => ("Chrome_WidgetWin_1", app),
         };
         hands::find(class, title).unwrap_or_else(|| panic!("{app}: its window is not open"))
@@ -972,13 +1345,14 @@ mod tests {
     /// Says 20 orders at the pace of speech, two at a time, to the real provider, and
     /// carries none out. The times are those of the app, from the last word to the moment
     /// the first act would start. The sounds and the two windows come from
-    /// `scripts/order-bench.ps1`, which runs this.
+    /// `scripts/order-bench.ps1`, which runs this. With `NOTCHVOX_LOCAL`, nothing leaves
+    /// this PC, and only the orders it understands alone can be right.
     #[test]
     #[ignore = "needs the windows of scripts/order-bench.ps1 and an API key"]
     fn orders_for_real() {
         let _turn = context::one_at_a_time();
-        let cloud = Cloud::pick("").expect("an API key");
-        let cloud = &cloud;
+        let cloud = std::env::var_os("NOTCHVOX_LOCAL").is_none().then(|| Cloud::pick("").expect("an API key"));
+        let cloud = cloud.as_ref();
         hands::find_apps();
         let next = std::sync::Mutex::new(0..BENCH.len());
         let results = std::sync::Mutex::new(Vec::new());
@@ -989,21 +1363,24 @@ mod tests {
             // Its names are the user's own: they stay here.
             let ours = app != "Orca";
             let ((known, to_know), (to, heard)) = (channel(), channel());
-            let live = cloud.line().filter(|_| ours).map(|line| Live::open(line, PROMPT.replace(IN_WRITING, BY_CALLING)));
+            let live = cloud.and_then(Cloud::line).filter(|_| ours).map(|line| listen(line, false));
             let mut listener = Listener::new(to_know, Ear::open("fr"), live, to);
             let window = window_of(app);
             thread::scope(|scope| {
                 let last = scope.spawn(move || {
-                    crate::voice::say(sound(at), &mut listener, Some(cloud))
+                    crate::voice::say(sound(at), &mut listener, cloud)
                 });
                 let start = Instant::now();
-                let scene = eyes.look(window, &config.context_exclude).unwrap();
-                let windows = hands::open_windows();
-                let world = World::of(&scene, &windows, &apps);
-                let screen = ours.then(|| told(None, &scene, &windows, &[]));
-                known.send(Known { sentences: sentences(&world, "fr"), screen }).unwrap();
-                let look = start.elapsed().as_millis();
-                let heard = heard.recv_timeout(Duration::from_secs(20)).expect("an order");
+                let mut scene = eyes.look(window, &config.context_exclude).unwrap();
+                let (mut seeing, windows) = (scene.seeing(), hands::open_windows());
+                let told = std::sync::Mutex::new(Vec::new());
+                let heard = order_in(&mut scene, &mut seeing, &heard, |scene| {
+                    let sentences = sentences(&World::of(scene, &windows, &apps, false), "fr");
+                    let _ = known.send(Known { sentences, screen: ours.then(|| shown(scene, &windows, &[], false)) });
+                    told.lock().unwrap().push(start.elapsed().as_millis().to_string());
+                });
+                let (heard, look) = (heard.expect("an order"), told.into_inner().unwrap().join(" then "));
+                let world = World::of(&scene, &windows, &apps, false);
                 let by_reflex = heard.words.as_deref().and_then(|words| reflex(words, &world));
                 let way = match (&by_reflex, &heard.plan) {
                     (Some(_), _) => "here",
@@ -1028,7 +1405,7 @@ mod tests {
                 };
                 let good = wanted.split('|').any(|wanted| shown.to_lowercase().starts_with(&wanted.to_lowercase()));
                 let line = format!(
-                    "{} {app:<9} {:>4} seen in {look:>4} ms {first:>6} ms  {way:<6} {said} -> {shown}",
+                    "{} {app:<9} {:>4} told in {look:>12} ms {first:>6} ms  {way:<6} {said} -> {shown}",
                     if good { "+" } else { "-" },
                     scene.controls.len()
                 );
@@ -1070,31 +1447,7 @@ mod tests {
         let mut orders = ACTS.iter().enumerate();
         let mut run = |window: Hwnd| {
             let (at, (_, words, yes)) = orders.next().unwrap();
-            let yes = *yes == "yes";
-            let (mut driving, mut listener) = begin(window, turned_on(), cloud.clone());
-            let (sound, voice) = (super::tests::sound(BENCH.len() + at), cloud.clone());
-            let said = thread::spawn(move || crate::voice::say(sound, &mut listener, voice.as_ref()));
-            let (mut steps, mut first) = (Vec::new(), None);
-            loop {
-                match driving.try_recv() {
-                    Some(Event::Confirm(what)) => {
-                        steps.push(format!("[asked: {what} -> {yes}]"));
-                        driving.answer(yes);
-                    }
-                    Some(Event::Doing(what)) => {
-                        first.get_or_insert(Instant::now());
-                        steps.push(what);
-                    }
-                    Some(Event::Done(say)) => break steps.push(format!("done {say}")),
-                    Some(Event::Failed(why)) => break steps.push(format!("FAILED {why}")),
-                    None => thread::sleep(Duration::from_millis(5)),
-                }
-            }
-            let (whole, said) = (Instant::now(), said.join().unwrap());
-            let after = |then: Instant| then.saturating_duration_since(said).as_millis();
-            thread::sleep(Duration::from_millis(400));
-            let first = first.map_or(0, after);
-            println!("{words}\n    first {first} ms, whole {} ms: {}", after(whole), steps.join(" | "));
+            carry(window, turned_on(), cloud.as_ref(), BENCH.len() + at, words, *yes == "yes");
         };
         let mut wrong = Vec::new();
         let mut check = |what: &str, good: bool| {
@@ -1137,6 +1490,8 @@ mod tests {
             Act::Launch(app) => format!("open {}", app.name),
             Act::Show(_, app) => format!("open {app} (its window)"),
             Act::Search(text) => format!("search {text}"),
+            Act::Touch(at, name) => format!("touch {at} {name}"),
+            Act::Look => "look".into(),
         }
     }
 }

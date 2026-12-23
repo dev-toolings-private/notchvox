@@ -61,6 +61,9 @@ pub struct Config {
     /// turns them on; `model`, by a model of the provider when the few verbs known here are
     /// not enough, which gets the names of the controls in sight; `reflex`, those verbs only.
     pub control: String,
+    /// May that model also get the texts and the drawings of the window in front, when names
+    /// are not enough?
+    pub control_sees: bool,
     /// Whether they may search the web.
     pub web: bool,
     /// Keep the conversations with the assistants on this PC. Else they are gone when
@@ -107,6 +110,7 @@ impl Default for Config {
             brief_for: vec!["opus".into(), "sol".into()],
             brief_language: "en".into(),
             control: "off".into(),
+            control_sees: false,
             web: true,
             keep_conversations: true,
             updates: true,
