@@ -8,6 +8,7 @@
 //!
 //! The same key can answer the questions, each provider with its own web search.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -167,6 +168,12 @@ impl Cloud {
         self.read(response).map(|_| ())
     }
 
+    /// Opens the connection while the user speaks: the handshake is done when it counts.
+    pub fn warm(&self) {
+        let cloud = self.clone();
+        std::thread::spawn(move || cloud.check());
+    }
+
     /// The models this key opens for the questions, the newest first. Only OpenAI's
     /// names say enough to tell them from the rest.
     pub fn models(&self) -> anyhow::Result<Vec<String>> {
@@ -232,6 +239,22 @@ impl Cloud {
         let answer = self.read(response)?;
         let text = answer["choices"][0]["message"]["content"].as_str().context(t!("cloud.no_text"))?;
         Ok(text.trim().trim_start_matches("<transcript>").trim_end_matches("</transcript>").trim().to_string())
+    }
+
+    /// What to do for a spoken order, as JSON: see `order_prompt.txt`.
+    pub fn decide(&self, system: &str, order: &str) -> anyhow::Result<String> {
+        let mut body: Value = serde_json::from_str(self.provider.options)?;
+        body["model"] = json!(self.provider.chat);
+        body["response_format"] = json!({ "type": "json_object" });
+        body["messages"] =
+            json!([{ "role": "system", "content": system }, { "role": "user", "content": order }]);
+        let response = agent()
+            .post(format!("{}/chat/completions", self.base))
+            .header("authorization", format!("Bearer {}", self.key))
+            .send_json(&body)
+            .with_context(|| t!("cloud.unreachable", name = self.provider.name))?;
+        let answer = self.read(response)?;
+        Ok(answer["choices"][0]["message"]["content"].as_str().context(t!("cloud.no_text"))?.to_string())
     }
 
     /// Answers a question, after these `turns` (asked, answered). With `web`, the
@@ -409,8 +432,10 @@ fn read(name: &str, mut response: ureq::http::Response<ureq::Body>) -> anyhow::R
     }
 }
 
+/// One for all: a connection that is still open saves the next request its handshake.
 fn agent() -> ureq::Agent {
-    waiting(ANSWER)
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| waiting(ANSWER));
+    AGENT.clone()
 }
 
 fn patient() -> ureq::Agent {

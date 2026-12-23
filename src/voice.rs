@@ -41,6 +41,11 @@ const QUIET: Duration = Duration::from_millis(250);
 /// and nobody who speaks waits this long.
 const SENTENCE: Duration = Duration::from_millis(250);
 const NOBODY: Duration = Duration::from_secs(8);
+/// An order is short, and nobody thinks in the middle of it.
+const ORDER_TAIL: Duration = Duration::from_millis(200);
+const ORDER_PAUSE: Duration = Duration::from_millis(600);
+/// Times an order may be transcribed ahead of its end: each one is billed.
+const AHEAD: usize = 4;
 const CONNECT: Duration = Duration::from_millis(500);
 const HANDSHAKE: Duration = Duration::from_secs(3);
 /// The cleanup LLM may be slow; past this the server is considered gone.
@@ -53,6 +58,8 @@ pub enum Mode {
     Dictation,
     /// Raw words, for the agent.
     Question,
+    /// Raw words, to carry out: every moment counts.
+    Order,
 }
 
 #[derive(Debug, PartialEq)]
@@ -62,6 +69,8 @@ pub enum Event {
     /// The user went quiet, and that ended the recording. Another event follows.
     Ended,
     Question(String),
+    /// An order, and when its last word was said.
+    Order(String, Instant),
     /// The text is in place: in that agent of Orca, or in the focused app.
     Written {
         to: Option<Agent>,
@@ -161,7 +170,7 @@ impl Voice {
             let by = By { cloud: cloud.as_ref(), server_ready, to: to.as_ref() };
             let mut log = Dictation {
                 at: journal::now(),
-                question: mode == Mode::Question,
+                question: mode != Mode::Dictation,
                 by: by.cloud.map_or(t!("server.yours"), |cloud| cloud.provider.name).into(),
                 ..Dictation::default()
             };
@@ -236,6 +245,10 @@ fn session(
     let mut resampler: Option<Resampler> = None;
     let mut silence = Silence::default();
     let mut released: Option<Instant> = None;
+    let mut ahead = Ahead::default();
+    if let (Mode::Order, Some(cloud)) = (mode, by.cloud) {
+        cloud.warm();
+    }
     loop {
         match sound.recv_timeout(Duration::from_millis(30)) {
             Ok(chunk) => {
@@ -248,6 +261,12 @@ fn session(
                 }
                 silence.hear(&new);
                 pcm.extend(new);
+                if let (Mode::Order, Some(cloud)) = (mode, by.cloud)
+                    && silence.spoke()
+                    && silence.lasted() >= QUIET
+                {
+                    ahead.transcribe(silence.loud, cloud, &pcm, config, dictionary);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -257,12 +276,16 @@ fn session(
         }
         if key.released.load(Ordering::SeqCst) {
             let since = released.get_or_insert_with(Instant::now).elapsed();
-            if since >= TAIL_MAX || (since >= TAIL_MIN && silence.lasted() >= QUIET) {
+            let tail = if mode == Mode::Order { ORDER_TAIL } else { TAIL_MIN };
+            if since >= TAIL_MAX || (since >= tail && silence.lasted() >= QUIET) {
                 break;
             }
         }
         if key.hands_free.load(Ordering::SeqCst) && released.is_none() {
-            let pause = Duration::from_millis(config.end_after_silence_ms).max(QUIET);
+            let pause = match mode {
+                Mode::Order => ORDER_PAUSE,
+                _ => Duration::from_millis(config.end_after_silence_ms).max(QUIET),
+            };
             let spoke = silence.spoken() >= SENTENCE;
             if (spoke && silence.lasted() >= pause) || (!spoke && silence.lasted() >= NOBODY) {
                 let _ = events.send(Event::Ended);
@@ -277,6 +300,7 @@ fn session(
             }
         }
     }
+    let spoken = Instant::now().checked_sub(silence.lasted()).unwrap_or(pressed);
     // Lets the microphone close now, not after the server's answer.
     drop(sound);
     log.sound = Duration::from_secs_f64(pcm.len() as f64 / f64::from(RATE));
@@ -305,6 +329,9 @@ fn session(
         link.finish(mode, context.as_ref())
     };
     let heard = match (by.cloud, link) {
+        (Some(_), _) if let Some(raw) = ahead.take(silence.loud) => {
+            Heard { text: raw.clone(), raw, cleanup: Duration::ZERO, send: false }
+        }
         (Some(cloud), _) => by_cloud(cloud, mode, &pcm, config, &log.app, &entries).or_else(|err| {
             if !by.server_ready {
                 return Err(err);
@@ -331,8 +358,10 @@ fn session(
     if key.cancelled.load(Ordering::SeqCst) || (!asked && !heard.contains(char::is_alphanumeric)) {
         return Ok(Event::Nothing);
     }
-    if mode == Mode::Question {
-        return Ok(Event::Question(heard));
+    match mode {
+        Mode::Question => return Ok(Event::Question(heard)),
+        Mode::Order => return Ok(Event::Order(heard, spoken)),
+        Mode::Dictation => {}
     }
     let text = polish::polish(&heard, &config.snippets, &entries);
     log.written.clone_from(&text);
@@ -405,7 +434,7 @@ fn by_cloud(
         Mode::Dictation if config.send == "voice" => polish::take_send(&raw),
         _ => (raw.clone(), false),
     };
-    if mode == Mode::Question || !cloud::needs_cleanup(&words) {
+    if mode != Mode::Dictation || !cloud::needs_cleanup(&words) {
         return Ok(Heard { text: words, raw, cleanup: Duration::ZERO, send });
     }
     let start = Instant::now();
@@ -415,6 +444,42 @@ fn by_cloud(
         words.clone()
     });
     Ok(Heard { raw, text, cleanup: start.elapsed(), send })
+}
+
+/// An order transcribed during the silence that may end it: when it does, the words are
+/// there, or almost.
+#[derive(Default)]
+struct Ahead {
+    /// How much had been said by then, as `Silence::loud`.
+    said: u32,
+    times: usize,
+    words: Option<Receiver<anyhow::Result<String>>>,
+}
+
+impl Ahead {
+    fn transcribe(
+        &mut self,
+        said: u32,
+        cloud: &Cloud,
+        pcm: &[i16],
+        config: &Config,
+        dictionary: &Mutex<Vec<polish::Entry>>,
+    ) {
+        if self.said == said || self.times == AHEAD {
+            return;
+        }
+        (self.said, self.times) = (said, self.times + 1);
+        let (tx, rx) = channel();
+        self.words = Some(rx);
+        let (cloud, pcm, language) = (cloud.clone(), pcm.to_vec(), config.language.clone());
+        let dictionary = dictionary.lock().unwrap().clone();
+        thread::spawn(move || tx.send(cloud.transcribe(&pcm, RATE, &language, &dictionary)));
+    }
+
+    /// The words, if nothing was said since. A failure is left to the usual way.
+    fn take(self, said: u32) -> Option<String> {
+        self.words.filter(|_| self.said == said)?.recv().ok()?.ok()
+    }
 }
 
 /// Tells how long nobody has been speaking. The noise of the room is learnt
@@ -775,6 +840,47 @@ mod tests {
         let (events, sound) = hands_free(&url, &[false; 120], 1_000);
         assert_eq!(events, [Event::Ended, Event::Nothing]);
         assert!((7_900..8_300).contains(&sound.as_millis()), "{sound:?}");
+    }
+
+    /// Says an order, 100 ms of it every 20 ms, to a provider that gives these answers.
+    fn order(sounds: &[(usize, bool)], answers: Vec<(u16, &'static str)>) -> (Event, usize) {
+        let (cloud, seen) = cloud::tests::provider(answers);
+        let key = Key::default();
+        key.hands_free.store(true, Ordering::SeqCst);
+        let (sound, sound_rx) = channel();
+        let sounds: Vec<bool> = sounds.iter().flat_map(|(count, loud)| vec![*loud; *count]).collect();
+        thread::spawn(move || {
+            for loud in sounds {
+                let samples = vec![if loud { 0.3 } else { 0.0 }; 1_600];
+                if sound.send(Chunk { rate: 16_000, samples }).is_err() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let by = By { cloud: Some(&cloud), server_ready: false, to: None };
+        let (config, mut log) = (Config::default(), Dictation::default());
+        let event =
+            session(Mode::Order, by, &config, &Mutex::default(), sound_rx, &key, &channel().0, &mut log).unwrap();
+        (event, seen.join().unwrap().len())
+    }
+
+    /// The first answer is for the connection opened in advance.
+    #[test]
+    fn an_order_is_transcribed_during_the_silence_that_ends_it() {
+        let (event, requests) = order(&[(5, true), (12, false)], vec![(200, "{}"), (200, r#"{"text":"Descends."}"#)]);
+        let Event::Order(words, spoken) = event else { panic!("{event:?}") };
+        assert_eq!((words.as_str(), requests), ("Descends.", 2));
+        // The silence was part of the wait, and counts as such.
+        assert!(spoken.elapsed() >= ORDER_PAUSE);
+    }
+
+    #[test]
+    fn an_order_that_goes_on_after_a_pause_is_heard_whole() {
+        let answers = vec![(200, "{}"), (200, r#"{"text":"Ouvre"}"#), (200, r#"{"text":"Ouvre Slack."}"#)];
+        let (event, requests) = order(&[(4, true), (4, false), (4, true), (12, false)], answers);
+        assert!(matches!(event, Event::Order(words, _) if words == "Ouvre Slack."));
+        assert_eq!(requests, 3);
     }
 
     /// Words spoken as the key goes up must reach the server.

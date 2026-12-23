@@ -60,7 +60,7 @@ fn other_app_in_front() -> bool {
 
 /// The shortcut that ends a dictation may still be held: Ctrl+V would turn into
 /// Ctrl+Shift+V.
-fn wait_for_free_modifiers() {
+pub fn wait_for_free_modifiers() {
     let held = || [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0.into()) } < 0);
     let start = Instant::now();
     while held() && start.elapsed() < Duration::from_secs(1) {

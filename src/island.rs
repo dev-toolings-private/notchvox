@@ -22,12 +22,14 @@ use crate::cloud::{Cloud, PROVIDERS};
 use crate::config::{self, Config};
 use crate::cue;
 use crate::glass::Glass;
+use crate::hands;
 use crate::history;
 use crate::i18n;
 use crate::journal;
 use crate::keys;
 use crate::mouse::{self, Mouse};
 use crate::orca::{self, Agent};
+use crate::order::{self, Driving};
 use crate::paste;
 use crate::place::{self, Folders, Place};
 use crate::places;
@@ -304,6 +306,8 @@ enum NoticeAction {
     Open(&'static str, &'static str),
     /// Sends what was just written, there or in the focused app.
     Send(Option<Agent>),
+    /// Lets the order do what it asked about.
+    Agree,
 }
 
 impl Notice {
@@ -440,6 +444,8 @@ enum Press {
     Dictate,
     Ask,
     Prepare,
+    /// Also the yes to what an order asks.
+    Order,
 }
 
 /// A task is being said: who it is for, and where they work, found meanwhile.
@@ -484,6 +490,8 @@ pub struct Island {
     said: Option<Said>,
     /// What is said is a task to prepare, not a question.
     preparing: Option<Preparing>,
+    /// The order being carried out.
+    driving: Option<Driving>,
     /// The last task prepared.
     brief: Option<Brief>,
     /// Of the searches.
@@ -527,6 +535,7 @@ pub struct Island {
     dictate: Option<(HotKey, &'static [&'static str])>,
     ask: Option<(HotKey, &'static [&'static str])>,
     prepare: Option<(HotKey, &'static [&'static str])>,
+    order: Option<(HotKey, &'static [&'static str])>,
     paste_last: Option<(HotKey, &'static [&'static str])>,
     /// Escape cancels, but only while something is recorded: other apps keep it.
     escape: Option<HotKey>,
@@ -583,6 +592,14 @@ impl Island {
         ];
         let (dictate, ask, paste_last) = (first_free(&dictate), first_free(&ask), first_free(&paste_last));
         let prepare = first_free(&prepare);
+        let order: [Shortcut; 2] = [
+            (Modifiers::CONTROL | Modifiers::ALT, Code::KeyK, &["Ctrl", "Alt", "K"]),
+            (Modifiers::CONTROL | Modifiers::SHIFT, Code::F12, &["Ctrl", "Maj", "F12"]),
+        ];
+        let order = (config.control != "off").then(|| first_free(&order)).flatten();
+        if order.is_some() {
+            std::thread::spawn(hands::find_apps);
+        }
         if dictate.is_none() {
             journal::note(t!("journal.no_free_shortcut"));
         }
@@ -636,6 +653,7 @@ impl Island {
             to_window: false,
             said: None,
             preparing: None,
+            driving: None,
             brief: None,
             briefs: 0,
             spoken: Vec::new(),
@@ -661,6 +679,7 @@ impl Island {
             dictate,
             ask,
             prepare,
+            order,
             paste_last,
             escape: None,
             hotkeys,
@@ -729,7 +748,7 @@ impl Island {
         island
     }
 
-    /// `NOTCHVOX_DEMO=hover|menu|listening|transcribing|silence|settings|key|window|talk|brief|diagnostic` opens the island in that
+    /// `NOTCHVOX_DEMO=hover|menu|listening|transcribing|silence|settings|key|window|talk|brief|order|diagnostic` opens the island in that
     /// state with sample content, to check the design without speaking.
     fn apply_demo(&mut self) {
         let Ok(demo) = std::env::var("NOTCHVOX_DEMO") else { return };
@@ -775,6 +794,10 @@ impl Island {
                         .into(),
                     action: Some(NoticeAction::Open("Ouvrir les paramètres", "ms-settings:privacy-speech")),
                 });
+            }
+            "order" => {
+                let what = t!("order.click", name = "Envoyer");
+                self.notice = Some(self.question_of_order(&what));
             }
             "listening" => {
                 self.phase = Phase::Listening;
@@ -908,6 +931,8 @@ impl Island {
                 Press::Ask
             } else if is(&self.prepare) {
                 Press::Prepare
+            } else if is(&self.order) {
+                Press::Order
             } else {
                 continue;
             };
@@ -932,6 +957,7 @@ impl Island {
         while let Some(event) = self.voice.try_recv() {
             self.on_voice(event, cx);
         }
+        self.follow_order(cx);
 
         while let Some(event) = self.speech.try_recv() {
             match event {
@@ -1133,9 +1159,13 @@ impl Island {
     fn shortcut_down(&mut self, press: Press, cx: &mut Context<Self>) {
         match self.phase {
             Phase::Listening => self.stop_listening(cx),
-            Phase::Thinking => {}
+            Phase::Thinking => {
+                if press == Press::Order && self.driving.as_ref().is_some_and(|driving| driving.asks) {
+                    self.agree(cx);
+                }
+            }
             Phase::Idle => {
-                if press != Press::Prepare && self.window_listens(cx) {
+                if matches!(press, Press::Dictate | Press::Ask) && self.window_listens(cx) {
                     self.listen_for_window(false, cx);
                     self.pressed = Some(Instant::now());
                     return;
@@ -1144,6 +1174,7 @@ impl Island {
                     Press::Dictate => self.start_voice(Mode::Dictation, cx),
                     Press::Ask => self.start_listening(cx),
                     Press::Prepare => self.start_preparing(cx),
+                    Press::Order => self.start_order(cx),
                 }
                 self.pressed = Some(Instant::now());
             }
@@ -1158,7 +1189,7 @@ impl Island {
         // A tap leaves the hands free: the next one ends it.
         if pressed.elapsed() >= TAP {
             self.stop_listening(cx);
-        } else if self.to_window {
+        } else if self.to_window || self.mode == Some(Mode::Order) {
             self.voice.end_on_silence();
         }
     }
@@ -1179,6 +1210,11 @@ impl Island {
             voice::Event::Question(text) => {
                 self.end_voice();
                 self.heard_question(text, cx);
+                return;
+            }
+            voice::Event::Order(text, spoken) => {
+                self.end_voice();
+                self.heard_order(text, spoken, cx);
                 return;
             }
             voice::Event::Written { to, sent, shell, text } => {
@@ -1264,7 +1300,70 @@ impl Island {
 
     /// What the bar shows: at rest while it listens for the window.
     fn shown(&self) -> Phase {
-        if self.to_window { Phase::Idle } else { self.phase }
+        // A question of the order takes the place of the bar.
+        let asks = self.driving.as_ref().is_some_and(|driving| driving.asks);
+        if self.to_window || asks { Phase::Idle } else { self.phase }
+    }
+
+    fn start_order(&mut self, cx: &mut Context<Self>) {
+        if !self.voice.ready() {
+            self.notice = Some(Notice::text(t!("order.needs_key")));
+            cx.notify();
+            return;
+        }
+        self.start_voice(Mode::Order, cx);
+        if let Ok(mut going) = self.going.lock() {
+            *going = Some(t!("order.going").into());
+        }
+    }
+
+    /// Carried out on the window the user is in. The bar stays busy meanwhile, so that
+    /// Escape stops it.
+    fn heard_order(&mut self, text: String, spoken: Instant, cx: &mut Context<Self>) {
+        let Some(window) = Hwnd::of_another_app().or(self.behind) else { return };
+        let (config, cloud) = (self.voice.config().clone(), self.voice.cloud().cloned());
+        self.driving = Some(order::begin(text.clone(), spoken, window, config, cloud));
+        self.phase = Phase::Thinking;
+        self.heard = text;
+        cx.notify();
+    }
+
+    fn follow_order(&mut self, cx: &mut Context<Self>) {
+        // The question left, unanswered or put off: that is a no.
+        if let Some(driving) = self.driving.as_mut().filter(|driving| driving.asks)
+            && self.notice.is_none()
+        {
+            driving.answer(false);
+        }
+        while let Some(event) = self.driving.as_mut().and_then(Driving::try_recv) {
+            match event {
+                order::Event::Doing(what) => self.heard = what,
+                order::Event::Confirm(what) => self.notice = Some(self.question_of_order(&what)),
+                order::Event::Done(say) | order::Event::Failed(say) => {
+                    self.driving = None;
+                    self.end_voice();
+                    self.notice = (!say.is_empty()).then(|| Notice::text(say));
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn question_of_order(&self, what: &str) -> Notice {
+        let keys = self.order.map_or(String::new(), |(_, keys)| {
+            keys.iter().map(|key| i18n::key(key)).collect::<Vec<_>>().join(" + ")
+        });
+        let text = t!("order.confirm", what = what, keys = keys);
+        Notice { since: Instant::now(), text, action: Some(NoticeAction::Agree) }
+    }
+
+    /// The user's yes, by the shortcut or by the button.
+    fn agree(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        if let Some(driving) = &mut self.driving {
+            driving.answer(true);
+        }
+        cx.notify();
     }
 
     /// The window is in front, on a conversation: what is said there belongs to it.
@@ -1701,11 +1800,12 @@ impl Island {
     }
 
     /// Their names and keys, as they could be registered.
-    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 4] {
+    pub fn shortcuts(&self) -> [(&'static str, Option<&'static [&'static str]>); 5] {
         [
             (t!("bar.dictate"), self.dictate.map(|(_, keys)| keys)),
             (t!("bar.ask"), self.ask.map(|(_, keys)| keys)),
             (t!("brief.shortcut"), self.prepare.map(|(_, keys)| keys)),
+            (t!("order.shortcut"), self.order.map(|(_, keys)| keys)),
             (t!("bar.paste_last"), self.paste_last.map(|(_, keys)| keys)),
         ]
     }
@@ -2130,13 +2230,16 @@ impl Island {
         if self.phase == Phase::Idle {
             return;
         }
-        let question = self.mode != Some(Mode::Dictation);
+        let question = !matches!(self.mode, Some(Mode::Dictation | Mode::Order)) && self.driving.is_none();
         if self.mode.is_none() {
             self.speech.send(speech::Command::Stop);
         }
         self.voice.cancel();
         self.end_voice();
         self.preparing = None;
+        if self.driving.take().is_some() {
+            self.notice = Some(Notice::text(t!("order.stopped")));
+        }
         if question {
             self.hovered = true;
             self.linger_ticks = LINGER_TICKS;
@@ -2310,6 +2413,10 @@ impl Island {
         self.notice.clone().map(|notice| {
             // « C'est écrit » comes back after every dictation: one line, one button.
             let sends = matches!(notice.action, Some(NoticeAction::Send(_)));
+            let later = match notice.action {
+                Some(NoticeAction::Agree) => t!("order.no"),
+                _ => t!("bar.later"),
+            };
             div()
                 .opacity(notice.opacity())
                 .p(px(12.))
@@ -2329,6 +2436,7 @@ impl Island {
                     let label = match action {
                         NoticeAction::Open(label, _) => label,
                         NoticeAction::Send(_) => t!("send.now"),
+                        NoticeAction::Agree => t!("order.go"),
                     };
                     div()
                         .flex()
@@ -2351,6 +2459,7 @@ impl Island {
                                 .on_click(cx.listener(move |this, _, _, cx| match action.clone() {
                                     NoticeAction::Open(_, url) => cx.open_url(url),
                                     NoticeAction::Send(to) => this.send_written(to, cx),
+                                    NoticeAction::Agree => this.agree(cx),
                                 })),
                         )
                         .children((!sends).then(|| {
@@ -2366,7 +2475,7 @@ impl Island {
                                 .text_color(rgb(color::FOREGROUND))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgba(color::SECONDARY)))
-                                .child(t!("bar.later"))
+                                .child(later)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.notice = None;
                                     cx.notify();
@@ -3063,7 +3172,8 @@ impl Island {
 
     fn render_listening(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let dictation = self.mode == Some(Mode::Dictation);
-        let going = self.going().filter(|_| dictation || self.preparing.is_some());
+        let order = self.mode == Some(Mode::Order);
+        let going = self.going().filter(|_| dictation || order || self.preparing.is_some());
         // The latest words matter most: with the place beside them, fewer of the first.
         let room = if going.is_some() { 26 } else { 38 };
         let middle = div().flex_1().min_w_0().flex().items_center().justify_center().gap(px(10.));

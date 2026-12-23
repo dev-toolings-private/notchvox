@@ -79,7 +79,7 @@ pub enum Edge {
     Bottom,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hwnd {
     raw: isize,
 }
@@ -90,6 +90,15 @@ impl Hwnd {
             RawWindowHandle::Win32(h) => Some(Self { raw: h.hwnd.get() }),
             _ => None,
         }
+    }
+
+    pub fn from_raw(window: HWND) -> Self {
+        Self { raw: window.0 as isize }
+    }
+
+    #[cfg(test)]
+    pub fn numbered(raw: isize) -> Self {
+        Self { raw }
     }
 
     pub fn hwnd(self) -> HWND {

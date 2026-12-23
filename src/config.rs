@@ -57,6 +57,10 @@ pub struct Config {
     pub brief_for: Vec<String>,
     /// The language of what is prepared: `en`, or `task` for the one it was said in.
     pub brief_language: String,
+    /// Prototype. How a spoken order is understood: `model`, by a model of the provider
+    /// when the few verbs known here are not enough, which gets the names of the controls
+    /// in sight; `reflex`, those verbs only; `off`, no order at all.
+    pub control: String,
     /// Whether they may search the web.
     pub web: bool,
     /// Keep the conversations with the assistants on this PC. Else they are gone when
@@ -102,6 +106,7 @@ impl Default for Config {
             brief_model: "claude-sonnet-5-5".into(),
             brief_for: vec!["opus".into(), "sol".into()],
             brief_language: "en".into(),
+            control: "model".into(),
             web: true,
             keep_conversations: true,
             updates: true,

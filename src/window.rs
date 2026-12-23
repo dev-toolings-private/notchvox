@@ -1114,7 +1114,7 @@ impl Control {
     }
 
     /// Each shortcut and its keys, or why it has none.
-    fn shortcut_rows(shortcuts: [(&'static str, Option<&'static [&'static str]>); 4]) -> Vec<AnyElement> {
+    fn shortcut_rows(shortcuts: [(&'static str, Option<&'static [&'static str]>); 5]) -> Vec<AnyElement> {
         shortcuts
             .into_iter()
             .map(|(name, keys)| {

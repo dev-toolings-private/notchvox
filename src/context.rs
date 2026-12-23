@@ -79,12 +79,12 @@ impl Pending {
     }
 }
 
-fn is_excluded(app: &str, exclude: &[String]) -> bool {
+pub fn is_excluded(app: &str, exclude: &[String]) -> bool {
     exclude.iter().any(|e| e.trim().to_lowercase() == app.to_lowercase())
 }
 
 /// Blank API keys, tokens and hashes. Keeps every other character as is.
-fn redact(text: &str) -> String {
+pub fn redact(text: &str) -> String {
     text.split_inclusive(char::is_whitespace)
         .map(|chunk| {
             let word = chunk.trim_end();
@@ -100,10 +100,10 @@ fn looks_secret(word: &str) -> bool {
     len >= 40 || (len >= 20 && digit && alpha)
 }
 
-struct Com;
+pub struct Com;
 
 impl Com {
-    fn init() -> Option<Self> {
+    pub fn init() -> Option<Self> {
         // SAFETY: balanced by CoUninitialize in Drop, on the same thread.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok().then_some(Self)
     }
@@ -162,7 +162,7 @@ fn foreground() -> Option<(String, String)> {
     }
 }
 
-fn process_name(pid: u32) -> Option<String> {
+pub fn process_name(pid: u32) -> Option<String> {
     // SAFETY: the handle is checked, then closed; the buffer outlives the call.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
@@ -176,7 +176,7 @@ fn process_name(pid: u32) -> Option<String> {
     }
 }
 
-fn automation() -> Result<IUIAutomation> {
+pub fn automation() -> Result<IUIAutomation> {
     // SAFETY: COM is initialised on this thread (`Com` guard held by the caller).
     unsafe {
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
@@ -336,6 +336,14 @@ fn split_at(selection: &IUIAutomationTextRange, field: &IUIAutomationTextRange) 
     }
 }
 
+/// UI Automation fails with E_FAIL when one thread starts COM while another one tears
+/// it down. The app runs one capture at a time; so do the tests.
+#[cfg(test)]
+pub fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,24 +373,20 @@ mod tests {
 
     /// Reads real Win32 edit controls through UI Automation, without taking focus.
     mod edit_control {
-        use std::sync::{Mutex, PoisonError, mpsc};
+        use std::sync::mpsc;
 
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
         use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::WindowsAndMessaging::*;
         use windows::core::HSTRING;
 
-        use super::super::{Com, MAX_BEFORE, around_caret, automation};
+        use super::super::{Com, MAX_BEFORE, around_caret, automation, one_at_a_time};
 
         const EM_SETSEL: u32 = 0x00B1;
         const PASSWORD: u32 = 0x0020;
 
-        /// UI Automation fails with E_FAIL when one thread starts COM while another
-        /// one tears it down. The app runs one capture at a time; so do the tests.
-        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-
         fn read(text: &str, style: u32, sel: (usize, isize)) -> Option<(String, String)> {
-            let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+            let _turn = one_at_a_time();
             let (class, text) = (HSTRING::from("EDIT"), HSTRING::from(text));
             let (tx, rx) = mpsc::channel();
             let owner = std::thread::spawn(move || unsafe {

@@ -55,6 +55,11 @@ efforts = {}
 speeds = {}
 # Whether they may search the web.
 web = true
+# Prototype: orders said out loud (Ctrl + Alt + K). "model": a model of your provider
+# understands them, and gets the names of the buttons, files and links in sight, never a
+# picture nor what fields contain. "reflex": a few verbs only, nothing but your voice
+# leaves. "off": no orders.
+control = "model"
 # « Prepare »: the model of Claude Code that looks through your project, read-only.
 # claude-haiku-5-5 costs less, and is less precise.
 brief_model = "claude-sonnet-5-5"
