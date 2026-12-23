@@ -22,7 +22,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check the version and its changelog
         run: |
           $version = $env:GITHUB_REF_NAME.Substring(1)
@@ -42,19 +42,19 @@ jobs:
     outputs:
       program: ${{ steps.program.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build the release
         run: cargo build --release --locked
       - name: Gather the licenses
         run: ./scripts/licenses.ps1
       # Alone in its artifact: it is what SignPath receives.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         id: program
         with:
           name: program
           path: target/release/notchvox.exe
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: licenses
           path: target/THIRD-PARTY-LICENSES.txt
@@ -68,12 +68,12 @@ jobs:
       contents: write # the draft release
       actions: read # SignPath reads the artifact and where it was built
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: program
           path: target/release
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: licenses
           path: target
