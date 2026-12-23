@@ -648,6 +648,8 @@ mod tests {
         let folder = find("CabinetWClass", "Notchvox-essai").unwrap();
         let page = find("Chrome_WidgetWin_1", "Notchvox-essai").unwrap();
         let eyes = Eyes::open().unwrap();
+        // The page may still hold what an earlier run wrote.
+        let word = |n: usize| format!("essai{}-{n}", std::process::id());
         for n in 0..8 {
             show(folder).unwrap();
             thread::sleep(Duration::from_millis(150));
@@ -655,17 +657,17 @@ mod tests {
             let name = if n % 2 == 0 { "Titre" } else { "Message" };
             let field = scene.controls.iter().position(|c| c.kind == "field" && c.name == name).unwrap();
             let start = Instant::now();
-            scene.write(Some(field), &format!("essai{n}"), &Config::default()).unwrap();
+            scene.write(Some(field), &word(n), &Config::default()).unwrap();
             println!("written in {} ms", start.elapsed().as_millis());
-            assert!(scene.controls[field].value().unwrap().contains(&format!("essai{n}")));
+            assert!(scene.controls[field].value().unwrap().contains(&word(n)));
         }
         // The other field did not get any of it. The page says so in its title, a little later.
         let start = Instant::now();
-        while !title(page).contains("essai7") && start.elapsed() < Duration::from_secs(1) {
+        while !title(page).contains(&word(7)) && start.elapsed() < Duration::from_secs(1) {
             thread::sleep(Duration::from_millis(20));
         }
         let title = title(page);
-        assert!((0..8).all(|n| title.matches(&format!("essai{n}")).count() == 1), "{title}");
+        assert!((0..8).all(|n| title.matches(&word(n)).count() == 1), "{title}");
     }
 
     /// Two orders close to each other, or an order while the app reads another window.
